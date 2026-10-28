@@ -89,9 +89,27 @@ env GOWASM=satconv
 go list -f '{{context.ToolTags}}'
 stdout 'wasm.satconv'
 
+# GOWASM=stackswitch defines GOWASM_stackswitch for the assembler, and no
+# other GOWASM value defines a GOWASM_ macro.
+env GOOS=js
+env GOWASM=stackswitch
+go build -a -n runtime
+stderr 'GOWASM_stackswitch'
+env GOWASM=satconv,stackswitch
+go list -f '{{context.ToolTags}}'
+stdout 'wasm\.stackswitch( |\])'
+go build -a -n runtime
+stderr 'GOWASM_stackswitch'
+env GOWASM=satconv
+go build -a -n runtime
+! stderr 'GOWASM_'
+env GOWASM=
+go build -a -n runtime
+! stderr 'GOWASM_'
+
 # Setting GOARCH=wasm and GOWASM=satconv,stackswitch via GOENV must derive
-# the wasm.* tool tags (selecting stackswitch_wasm.go), without leaking
-# host-arch tool tags.
+# the wasm.* tool tags (selecting stackswitch_wasm.go) and define
+# GOWASM_stackswitch, without leaking host-arch tool tags.
 env GOOS=
 env GOARCH=
 env GOWASM=
@@ -103,6 +121,13 @@ stdout 'wasm\.satconv wasm\.signext wasm\.stackswitch\]'
 go list -f '{{.GoFiles}}' runtime
 stdout 'stackswitch_wasm\.go'
 ! stdout 'stackswitch_stub\.go'
+go build -a -n runtime
+stderr 'GOWASM_stackswitch'
+
+# An invalid GOWASM in GOENV is rejected.
+cp badwasm.env $GOENV
+! go build -n runtime
+stderr 'go: invalid GOWASM: no such feature "bogus"'
 
 -- amd64.env --
 GOOS=linux
@@ -119,3 +144,8 @@ package p
 GOOS=js
 GOARCH=wasm
 GOWASM=satconv,stackswitch
+
+-- badwasm.env --
+GOOS=js
+GOARCH=wasm
+GOWASM=stackswitch,bogus
