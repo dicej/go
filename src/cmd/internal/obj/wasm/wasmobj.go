@@ -1191,8 +1191,7 @@ var notUsePC_B = map[string]bool{
 	"memeqbody":               true,
 	"memcmp":                  true,
 	"memchr":                  true,
-	"runtime.wasm_goentry":    true,
-	"runtime.wasm_g0entry":    true,
+	"wasm_goentry":            true,
 	"wasm_scheduler_loop":     true,
 	"wasm_resume":             true,
 }
@@ -1234,7 +1233,7 @@ func assemble(ctxt *obj.Link, s *obj.LSym, newprog obj.ProgAlloc) {
 		"_rt0_wasm32_wasip1", "_rt0_wasm32_wasip1_lib",
 		"wasm_export_run", "wasm_export_resume", "wasm_export_getsp",
 		"runtime.wasmDiv", "runtime.wasmTruncS", "runtime.wasmTruncU", "memeqbody",
-		"runtime.wasm_goentry", "runtime.wasm_g0entry", "wasm_scheduler_loop", "wasm_resume":
+		"wasm_scheduler_loop":
 		varDecls = []*varDecl{}
 		useAssemblyRegMap()
 	case "wasm_pc_f_loop":
@@ -1242,6 +1241,13 @@ func assemble(ctxt *obj.Link, s *obj.LSym, newprog obj.ProgAlloc) {
 		if ctxt.Arch.PtrSize == 4 {
 			varDecls = []*varDecl{{count: 1, typ: i32}}
 		}
+		useAssemblyRegMap()
+	case "wasm_goentry":
+		varDecls = []*varDecl{{count: 2, typ: i64}} // R0, R1
+		useAssemblyRegMap()
+	case "wasm_resume":
+		// R0 is the i32 slot parameter.
+		varDecls = []*varDecl{{count: 1, typ: contRef}} // R1
 		useAssemblyRegMap()
 	case "wasm_pc_f_loop_export":
 		varDecls = []*varDecl{{count: 2, typ: i32}}
@@ -1320,6 +1326,9 @@ func assemble(ctxt *obj.Link, s *obj.LSym, newprog obj.ProgAlloc) {
 	for _, decl := range varDecls {
 		writeUleb128(w, decl.count)
 		w.WriteByte(byte(decl.typ))
+		if decl.typ == contRef {
+			w.WriteByte(ContinuationTypeIndex)
+		}
 	}
 
 	if hasLocalSP {
@@ -1682,6 +1691,11 @@ const (
 	f32  valueType = 0x7D
 	f64  valueType = 0x7C
 	v128 valueType = 0x7b
+
+	// contRef is (ref null $cont), a nullable reference to the continuation
+	// type, for locals under GOWASM=stackswitch. It is encoded as 0x63
+	// followed by ContinuationTypeIndex.
+	contRef valueType = 0x63
 )
 
 func regType(reg int16) valueType {
