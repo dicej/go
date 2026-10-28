@@ -7,6 +7,7 @@ package asm
 import (
 	"bufio"
 	"bytes"
+	"encoding/hex"
 	"fmt"
 	"internal/buildcfg"
 	"os"
@@ -204,6 +205,11 @@ Diff:
 		t.FailNow()
 	}
 
+	if goarch == "wasm" {
+		checkWasmEncodings(t, top, hexByLine)
+		return
+	}
+
 	for p := top; p != nil; p = p.Link {
 		if p.As == obj.ATEXT {
 			text = p.From.Sym
@@ -256,6 +262,54 @@ Diff:
 		}
 	}
 
+}
+
+// checkWasmEncodings checks the instruction encodings in hexByLine for Wasm.
+// On Wasm, p.Pc is a resume-point index (PC_B), not a byte offset, so the
+// generic check, which slices text.P by p.Pc, can't find an instruction's
+// bytes. Instead, it relies on Wasm emitting a function's instructions in
+// order after its locals declaration: each encoding must match the bytes
+// that follow those of the previous annotated instruction. So the test
+// functions must declare no locals and get no instructions added by the
+// assembler before or between the annotated ones.
+func checkWasmEncodings(t *testing.T, top *obj.Prog, hexByLine map[string]string) {
+	var code []byte
+	for p := top; p != nil; p = p.Link {
+		if p.As == obj.ATEXT {
+			code = p.From.Sym.P
+			// Skip the locals declaration: a count of 0.
+			if len(code) == 0 || code[0] != 0 {
+				t.Fatalf("%s: function declares locals", p)
+			}
+			code = code[1:]
+			continue
+		}
+		hexes := hexByLine[p.Line()]
+		if hexes == "" {
+			continue
+		}
+		delete(hexByLine, p.Line())
+		want, err := hex.DecodeString(hexes)
+		if err != nil {
+			t.Errorf("%s: bad encoding %q: %v", p, hexes, err)
+			continue
+		}
+		have := code[:min(len(want), len(code))]
+		code = code[len(have):]
+		if !bytes.Equal(have, want) {
+			t.Errorf("%s: have encoding %x, want %s", p, have, hexes)
+		}
+	}
+	if len(hexByLine) > 0 {
+		var missing []string
+		for key := range hexByLine {
+			missing = append(missing, key)
+		}
+		sort.Strings(missing)
+		for _, line := range missing {
+			t.Errorf("%s: did not find instruction encoding", line)
+		}
+	}
 }
 
 func isHexes(s string) bool {
@@ -547,4 +601,8 @@ func TestRISCV64Validation(t *testing.T) {
 
 func TestS390XEndToEnd(t *testing.T) {
 	testEndToEnd(t, "s390x", "s390x")
+}
+
+func TestWasmEndToEnd(t *testing.T) {
+	testEndToEnd(t, "wasm", "wasm")
 }
