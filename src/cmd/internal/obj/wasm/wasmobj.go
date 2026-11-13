@@ -217,12 +217,24 @@ var (
 	wasm_pc_f_loop_export *obj.LSym
 	wasmExportCall        *obj.LSym
 	runtimeNotInitialized *obj.LSym
+
+	// Pending recoveries across host calls, under GOWASM=stackswitch
+	// (see runtime.wasmHostLevel).
+	wasmUnwindPending   *obj.LSym
+	wasmPendingAtImport *obj.LSym
+	wasmUnwindSP        *obj.LSym
+	wasmUnwindAction    *obj.LSym
 )
 
 const (
 	/* mark flags */
 	WasmImport = 1 << 0
 )
+
+// wasmPendingThrowExit is the value of runtime.wasmUnwindAction that has an
+// import wrapper throw $exit (see appendPendingUnwind). It must match
+// runtime.wasmPendingThrowExit.
+const wasmPendingThrowExit = 2
 
 type wasmPCRelocMarker struct{}
 
@@ -258,6 +270,10 @@ func instinit(ctxt *obj.Link) {
 	// GOWASM=stackswitch builds refer to it.
 	wasmExportCall = ctxt.Lookup("wasm_export_call")
 	runtimeNotInitialized = ctxt.Lookup("runtime.notInitialized")
+	wasmUnwindPending = ctxt.Lookup("runtime.wasmUnwindPending")
+	wasmPendingAtImport = ctxt.LookupABI("runtime.wasmPendingAtImport", obj.ABIInternal)
+	wasmUnwindSP = ctxt.Lookup("runtime.wasmUnwindSP")
+	wasmUnwindAction = ctxt.Lookup("runtime.wasmUnwindAction")
 }
 
 func preprocess(ctxt *obj.Link, s *obj.LSym, newprog obj.ProgAlloc) {
@@ -1018,6 +1034,7 @@ func genWasmImportWrapper(ctxt *obj.Link, s *obj.LSym, appendp func(p *obj.Prog,
 		p = appendp(p, ACall, to)
 
 		p.Mark = WasmImport
+		p = appendPendingUnwind(p, appendp)
 	} else {
 		if len(wi.Results) > 1 {
 			// TODO(evanphx) implement support for the multi-value proposal:
@@ -1065,6 +1082,7 @@ func genWasmImportWrapper(ctxt *obj.Link, s *obj.LSym, appendp func(p *obj.Prog,
 		// offset of the imported function in the wasm imports.
 		p = appendp(p, ACall, to)
 		p.Mark = WasmImport
+		p = appendPendingUnwind(p, appendp)
 
 		if len(wi.Results) == 1 {
 			f := wi.Results[0]
@@ -1145,12 +1163,9 @@ func genWasmImportWrapper(ctxt *obj.Link, s *obj.LSym, appendp func(p *obj.Prog,
 // Wasm locals start at zero; FRAMEOFF is set after the prologue's stack check
 // and frame allocation (SP -= framesize), and a live
 // frame's offset is never 0. (A frame on g0, whose stack.hi may be 0, has a
-// non-zero FRAMEOFF too, and is never the recovering frame.) FRAMEOFF is
-// also 0 in a frame entered at a resume point rather than at its entry,
-// after its goroutine restarted at wasm_goentry: a recovery into such a
-// frame unwinds to wasm_goentry, which restarts the goroutine at the frame's
-// deferreturn. The handler is self-contained, so that a recovered panic
-// doesn't re-enter the function's body:
+// non-zero FRAMEOFF too, and is never the recovering frame.) The handler is
+// self-contained, so that a recovered panic doesn't re-enter the function's
+// body:
 //
 //	loop $h
 //	    wasmUnwindOff != FRAMEOFF || FRAMEOFF == 0
@@ -1265,6 +1280,43 @@ func appendUnwindHandler(ctxt *obj.Link, s *obj.LSym, last, target *obj.Prog, go
 	return loop, pc
 }
 
+// appendPendingUnwind appends the post-call pending-recovery check for a
+// host import wrapper under GOWASM=stackswitch (see runtime.wasmHostLevel).
+// If a callback during the import panicked and recovered in a frame below the
+// import, the wrapper unwinds this continuation (returns 1), abandons this
+// host level (throws $exit), or continues normally if this level was entered
+// after the recovery became pending.
+func appendPendingUnwind(p *obj.Prog, appendp func(p *obj.Prog, as obj.As, args ...obj.Addr) *obj.Prog) *obj.Prog {
+	if !buildcfg.GOWASM.StackSwitch {
+		return p
+	}
+	addr := func(s *obj.LSym) obj.Addr {
+		return obj.Addr{Type: obj.TYPE_ADDR, Name: obj.NAME_EXTERN, Sym: s}
+	}
+	p = appendp(p, AI32Const, addr(wasmUnwindPending))
+	p = appendp(p, AI32Load, constAddr(0))
+	p = appendp(p, AIf)
+	p = appendp(p, ACALLNORESUME, obj.Addr{Type: obj.TYPE_MEM, Name: obj.NAME_EXTERN, Sym: wasmPendingAtImport})
+	p = appendp(p, AI32Const, addr(wasmUnwindAction))
+	p = appendp(p, AI32Load, constAddr(0))
+	p = appendp(p, AIf) // 0: continue
+	p = appendp(p, AI32Const, addr(wasmUnwindSP))
+	p = appendp(p, AI32Load, constAddr(0))
+	p = appendp(p, ASet, regAddr(REG_SP))
+	p = appendp(p, AI32Const, addr(wasmUnwindAction))
+	p = appendp(p, AI32Load, constAddr(0))
+	p = appendp(p, AI32Const, constAddr(wasmPendingThrowExit))
+	p = appendp(p, AI32Eq)
+	p = appendp(p, AIf)
+	p = appendp(p, AThrow, constAddr(ExitTagIndex))
+	p = appendp(p, AEnd)
+	p = appendp(p, AI32Const, constAddr(1))
+	p = appendp(p, AReturn)
+	p = appendp(p, AEnd)
+	p = appendp(p, AEnd)
+	return p
+}
+
 // Generate function body for wasmexport wrapper function.
 func genWasmExportWrapper(ctxt *obj.Link, s *obj.LSym, appendp func(p *obj.Prog, as obj.As, args ...obj.Addr) *obj.Prog) {
 	we := s.Func().WasmExport
@@ -1322,6 +1374,33 @@ func genWasmExportWrapper(ctxt *obj.Link, s *obj.LSym, appendp func(p *obj.Prog,
 			p = appendp(p, AI32Store8, constAddr(f.Offset))
 		default:
 			panic("bad param type")
+		}
+	}
+
+	if buildcfg.GOWASM.StackSwitch && len(we.Results) == 1 {
+		// A recovery across host calls may abandon the call (see
+		// runtime.wasmHostLevel). The host then gets this result slot,
+		// which the Go function never wrote: make it zero.
+		f := we.Results[0]
+		switch f.Type {
+		case obj.WasmI64, obj.WasmF64:
+			p = appendp(p, AGet, regAddr(REG_SP))
+			p = appendp(p, AI64Const, constAddr(0))
+			p = appendp(p, AI64Store, constAddr(f.Offset))
+		case obj.WasmV128:
+			for off := f.Offset; off < f.Offset+16; off += 8 {
+				p = appendp(p, AGet, regAddr(REG_SP))
+				p = appendp(p, AI64Const, constAddr(0))
+				p = appendp(p, AI64Store, constAddr(off))
+			}
+		case obj.WasmBool:
+			p = appendp(p, AGet, regAddr(REG_SP))
+			p = appendp(p, AI32Const, constAddr(0))
+			p = appendp(p, AI32Store8, constAddr(f.Offset))
+		default: // the result is loaded with I32Load
+			p = appendp(p, AGet, regAddr(REG_SP))
+			p = appendp(p, AI32Const, constAddr(0))
+			p = appendp(p, AI32Store, constAddr(f.Offset))
 		}
 	}
 
@@ -1502,7 +1581,7 @@ func assemble(ctxt *obj.Link, s *obj.LSym, newprog obj.ProgAlloc) {
 		}
 		useAssemblyRegMap()
 	case "wasm_goentry":
-		varDecls = []*varDecl{{count: 2, typ: i64}} // R0, R1
+		varDecls = []*varDecl{{count: 1, typ: i64}} // R0
 		useAssemblyRegMap()
 	case "wasm_resume":
 		// R0 is the i32 slot parameter.

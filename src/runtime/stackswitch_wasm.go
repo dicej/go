@@ -41,7 +41,10 @@
 
 package runtime
 
-import "internal/abi"
+import (
+	"internal/abi"
+	"internal/runtime/sys"
+)
 
 const (
 	// wasmContTable is the index of the continuation table among the
@@ -198,9 +201,8 @@ var (
 // Called from stackswitch_wasm.s.
 
 // wasmBadReturn calls throw when a function returns normally to wasm_goentry
-// with a return address other than runtime.goexit+PCQuantum, unless a
-// recovered panic restarted the goroutine mid-function and the return
-// address is a resume point after a call.
+// with a return address other than runtime.goexit+PCQuantum or an active
+// //go:wasmexport wrapper.
 func wasmBadReturn() {
 	throw("wasm: unexpected return to wasm_goentry")
 }
@@ -243,10 +245,10 @@ func wasmBadPause() {
 	throw("wasm: pause called on g0")
 }
 
-// wasmHostTooDeep calls throw when host calls into Go nest more than
-// wasmMaxHostLevels deep.
-func wasmHostTooDeep() {
-	throw("wasm: host calls into Go nested too deeply")
+// wasmBadUnwind calls throw when a recovered panic's unwind reaches the
+// continuation's root function (wasm_goentry).
+func wasmBadUnwind() {
+	throw("wasm: recovered panic unwound past its continuation")
 }
 
 // wasmBadExportReturn calls throw when a //go:wasmexport function returns to
@@ -287,15 +289,14 @@ func wasmBadUnwindOff() {
 // costs no stack walk, and returning 1 is what a goroutine switch did before
 // GOWASM=stackswitch, so every call already checks for it.
 //
-// The recovering frame may have no live Wasm frame on the continuation that
-// unwinds: JavaScript may have called back into Go above it, so that it is on
-// an outer continuation, below the host's frames. The unwinding then reaches
-// wasm_goentry, which clears wasmUnwindOff and restarts the goroutine at
-// g.sched.pc, the recovering frame's deferreturn, as the port without stack
-// switching does. As on that port, the interrupted JavaScript call, and the
-// Wasm frames of the outer continuation from the recovering frame up to the
-// import, stay live: if JavaScript returned into that call, Go frames that
-// have already run would run again, on a Go stack that may have been reused.
+// Every Go frame between the switch to g0 and the recovering frame has a live
+// Wasm frame on the continuation that unwinds. Frames below a host call into
+// Go are on an outer continuation: wasmPrepareUnwind leaves a recovery into
+// one of them pending, and the unwinding starts on that continuation when the
+// host returns (see wasmPendingAtImport). A goroutine's Wasm frames are
+// otherwise only discarded when it pauses, at its entry function, which has
+// no Go frames below it. So the unwinding always stops at the recovering
+// frame; if it reached wasm_goentry, wasm_goentry would throw (wasmBadUnwind).
 //
 // wasmUnwindOff is 0 at all other times. Unwinds that are not a recovery (of
 // dead frames after a goroutine switch, see RESUME_AFTER_G0, or to pause to
@@ -310,6 +311,209 @@ var wasmUnwindOff uint32
 // only while wasmUnwindOff is non-zero; wasm_unwind_stop masks off PC_B to
 // check that unwinding stopped in the expected function.
 var wasmUnwindTarget uintptr
+
+// Host levels and pending unwinds.
+//
+// Go runs //go:wasmimport functions (including gojs imports such as
+// syscall/js.valueCall) on the calling goroutine's continuation, and the
+// host may call back into Go before returning: a js.FuncOf callback
+// (wasm_export_resume) or a //go:wasmexport function (wasm_export_call). Each
+// such call runs a nested scheduler loop (wasm_host_loop) on a new host
+// level, on top of the native frames of the host and of the continuation that
+// called the import. A goroutine that called an import keeps running in
+// callbacks on its own Go stack (above the import's frame in call order, at
+// lower stack addresses), but on a separate continuation.
+//
+// When a panic in a callback is recovered by a frame below the import, that
+// frame is on an outer continuation: no unwinding can reach it, because the
+// host's frames are in between. Instead the recovery is left pending: the
+// callback's continuation is abandoned (by throwing $exit to its host level's
+// wasm_host_loop, which returns to the host as if the callback had
+// returned), and when the host returns from the import into the outer
+// continuation, the import wrapper sees the pending recovery
+// (wasmUnwindPending) and unwinds from there, where the recovering frame is
+// live.
+//
+// The pending action is recorded in the host level whose import the host
+// returns to: unwind on the level that holds the recovering frame, and
+// abandon the levels between it and the callback. A level the host enters
+// later (it calls back into Go again before returning, for example from a
+// JavaScript finally block) starts with no action, so its imports continue
+// normally, and a recovery in it leaves the outer levels' actions alone,
+// unless it unwinds past them too.
+//
+// The host sees an abandoned call return normally: a js.FuncOf callback
+// returns undefined, and a //go:wasmexport function returns zero. JavaScript
+// code may still call back into Go before returning to the import, even
+// though the Go frames that registered the callback have run their deferred
+// calls. The abandoned continuation is not reused, so each abandonment
+// leaves one continuation behind.
+
+// A wasmHostLevel records a host call into Go.
+type wasmHostLevel struct {
+	gp    guintptr // the goroutine running when the host called in
+	spOff uintptr  // gp.stack.hi minus the SP the host expects back
+	event bool     // a js.FuncOf callback, whose handleEvent pushed an event
+
+	// action is what a pending recovery does when the host returns to
+	// this level's import, which actionG called: wasmPendingUnwind to
+	// unwind to the recovering frame, which runtime.recovery resumes at
+	// pc, with SP at actionG.stack.hi-frameOff, or wasmPendingThrowExit
+	// to abandon this level too. It is 0 if no recovery is pending here.
+	action   int32
+	actionG  guintptr
+	pc       uintptr
+	frameOff uintptr
+}
+
+// Kinds of host calls into Go, stored in wasmHostKind.
+const (
+	wasmHostStart    = 0 // the program's start
+	wasmHostCallback = 1 // a js.FuncOf callback
+	wasmHostExport   = 2 // a //go:wasmexport function
+)
+
+var (
+	// wasmHostLevels[0:wasmHostDepth] is the stack of active host calls;
+	// level 0 is the outermost active call (wasm_export_run,
+	// _rt0_wasm_wasip1, an async wasm_export_resume, or a top-level
+	// //go:wasmexport call).
+	wasmHostLevels [wasmMaxHostLevels]wasmHostLevel
+
+	// wasmHostKind is the kind of host call wasm_host_loop is entering. A
+	// caller other than the program's start stores it before calling
+	// wasm_host_loop, and wasmHostEnter resets it.
+	wasmHostKind int32
+
+	// wasmUnwindPending is the number of host levels with a pending
+	// action. The import wrappers check it when the host returns.
+	wasmUnwindPending int32
+
+	// wasmUnwindAction tells the code that called wasmPrepareUnwind or
+	// wasmPendingAtImport what to do, with SP set to wasmUnwindSP: return 1
+	// to unwind to the recovering frame (wasmPendingUnwind), or throw
+	// $exit (wasmPendingThrowExit), to abandon the callback's continuation
+	// and return to the host. 0 means continue normally: no recovery is
+	// pending at the import's level. Assembly reads wasmUnwindSP with an
+	// I32Load, the low half on little-endian Wasm: linear memory addresses
+	// fit in 32 bits.
+	wasmUnwindAction int32
+	wasmUnwindSP     uintptr
+)
+
+// Must match cmd/internal/obj/wasm/wasmobj.go and stackswitch_wasm.s.
+const (
+	wasmPendingUnwind    = 1
+	wasmPendingThrowExit = 2
+)
+
+// wasmHostEnter records a new host level. It is called by wasm_host_loop,
+// with the SP at the host's call as its caller's SP.
+//
+//go:nosplit
+func wasmHostEnter() {
+	d := wasmHostDepth
+	if d >= wasmMaxHostLevels {
+		throw("wasm: host calls into Go nested too deeply")
+	}
+	gp := getg()
+	l := &wasmHostLevels[d]
+	if l.action != 0 {
+		// A previous level d ended without returning to its import.
+		wasmUnwindPending--
+	}
+	*l = wasmHostLevel{}
+	l.gp.set(gp)
+	if gp.stack.hi != 0 {
+		l.spOff = gp.stack.hi - sys.GetCallerSP()
+		if wasmHostKind == wasmHostExport {
+			// The wrapper of a //go:wasmexport function pushed its
+			// return address before calling wasm_export_call. The host
+			// expects SP back above it, where the exported function's RET
+			// would have left it.
+			l.spOff -= 8
+		}
+	}
+	l.event = wasmHostKind == wasmHostCallback
+	wasmHostKind = wasmHostStart
+	wasmHostDepth = d + 1
+}
+
+// wasmHostBoundary returns the SP at host level d's call into Go, if gp made
+// it, or 0.
+//
+//go:nosplit
+func wasmHostBoundary(gp *g, d int32) uintptr {
+	l := &wasmHostLevels[d]
+	if d == 0 || l.gp.ptr() != gp || l.spOff == 0 {
+		return 0
+	}
+	return gp.stack.hi - l.spOff
+}
+
+// wasmSetPending records a pending action for when the host returns to host
+// level d's import, which gp called.
+func wasmSetPending(d int32, gp *g, action int32) {
+	l := &wasmHostLevels[d]
+	if l.action == 0 {
+		wasmUnwindPending++
+	}
+	l.action = action
+	l.actionG.set(gp)
+}
+
+// wasmAbandonLevel prepares to abandon the innermost host level, which gp
+// entered and which ran a callback that a pending recovery unwinds: it pops
+// the callback's event, and sets SP to the SP the host expects back.
+//
+//go:nosplit
+func wasmAbandonLevel(gp *g) {
+	d := wasmHostDepth - 1
+	l := &wasmHostLevels[d]
+	b := wasmHostBoundary(gp, d)
+	if b == 0 {
+		throw("wasm: cannot abandon a host call into Go made by another goroutine")
+	}
+	if l.event {
+		wasmAbandonEvent(gp)
+	}
+	wasmUnwindSP = b
+	wasmUnwindAction = wasmPendingThrowExit
+}
+
+// wasmPendingAtImport is called from the wrapper of a host import, when the
+// host returns from it while a recovery is pending at some level. If one is
+// pending at this import's level, it consumes it: it sets up the unwinding to
+// the recovering frame, which is on this level's continuation, or abandons
+// this level too. Otherwise the import continues normally.
+//
+// It must not be preempted while a recovery is pending, so it is nosplit.
+//
+//go:nosplit
+func wasmPendingAtImport() {
+	l := &wasmHostLevels[wasmHostDepth-1]
+	action := l.action
+	if action == 0 {
+		wasmUnwindAction = 0
+		return
+	}
+	// Consume the action first: a throw below prints through imports,
+	// whose wrappers would see it again.
+	l.action = 0
+	wasmUnwindPending--
+	gp := getg()
+	if gp != l.actionG.ptr() {
+		throw("wasm: another goroutine returned from a host call while a recovery across host calls was pending")
+	}
+	if action == wasmPendingThrowExit {
+		wasmAbandonLevel(gp)
+		return
+	}
+	wasmUnwindOff = uint32(l.frameOff)
+	wasmUnwindTarget = l.pc
+	wasmUnwindSP = gp.stack.hi - l.frameOff
+	wasmUnwindAction = wasmPendingUnwind
+}
 
 // wasmGoexitResume continues runtime.Goexit after one of the deferred calls
 // it runs recovered a panic. runtime.recovery leaves Goexit's _panic in
@@ -326,12 +530,54 @@ func wasmGoexitResume() {
 	goexitRunDefers(p)
 }
 
-// wasmPrepareUnwind sets wasmUnwindOff and wasmUnwindTarget for an unwinding
-// that resumes gp at targetPC in its frame at targetSP, after
-// runtime.recovery.
+// wasmPrepareUnwind sets wasmUnwindOff, wasmUnwindTarget, wasmUnwindSP, and
+// wasmUnwindAction for an unwind that resumes gp at targetPC in its frame at
+// targetSP after runtime.recovery.
+//
+// If the recovering frame is on an outer continuation, below a host call
+// into Go, it leaves the recovery pending instead (see wasmHostLevel), and
+// has RESUME_AFTER_G0 abandon the current continuation by throwing $exit.
+// That requires gp to have entered every host level it abandons: if another
+// goroutine entered one, the throw would return from that goroutine's host
+// call, so it is a fatal error.
 //
 // It runs on g0's stack (see RESUME_AFTER_G0), called from assembly.
 func wasmPrepareUnwind(gp *g, targetSP, targetPC uintptr) {
-	wasmUnwindOff = uint32(gp.stack.hi - targetSP)
-	wasmUnwindTarget = targetPC
+	// Find the level whose import's continuation holds the recovering
+	// frame: walk down the levels while the frame is below gp's host call
+	// into the level, which gp's continuation running on it made.
+	d := wasmHostDepth - 1
+	level := d
+	for {
+		k := level // gp's innermost host level at or below level
+		for k > 0 && wasmHostLevels[k].gp.ptr() != gp {
+			k--
+		}
+		if b := wasmHostBoundary(gp, k); b == 0 || targetSP <= b {
+			break
+		}
+		if k != level {
+			throw("wasm: cannot recover a panic across a host call while another goroutine's host call into Go is active")
+		}
+		level--
+	}
+	if level == d {
+		wasmUnwindOff = uint32(gp.stack.hi - targetSP)
+		wasmUnwindTarget = targetPC
+		wasmUnwindAction = wasmPendingUnwind
+		wasmUnwindSP = targetSP
+		return
+	}
+	// The recovering frame is on an outer continuation: unwind to it when
+	// the host returns to level's import, and abandon the levels in
+	// between. This replaces any recovery pending at those levels, whose
+	// frames this one unwinds.
+	for k := level + 1; k < d; k++ {
+		wasmSetPending(k, gp, wasmPendingThrowExit)
+	}
+	wasmSetPending(level, gp, wasmPendingUnwind)
+	l := &wasmHostLevels[level]
+	l.pc = targetPC
+	l.frameOff = gp.stack.hi - targetSP
+	wasmAbandonLevel(gp)
 }
