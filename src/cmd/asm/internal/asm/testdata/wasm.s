@@ -17,5 +17,10 @@ TEXT runtime·notInitialized(SB), NOSPLIT, $0-0 // TEXT runtime.notInitialized(S
 	RefIsNull                                         // d1
 	RefFunc runtime·notInitialized(SB) // RefFunc runtime.notInitialized(SB) // d2
 	ContNew                                           // e002
-	Suspend                                           // e200
+	Suspend $0                                        // e200
 	Resume                                            // e30201000000
+	Block                                             // 0240
+	TryTable $1                                       // 1f4001000100
+	Throw $1                                          // 0801
+	End                                               // 0b
+	End                                               // 0b
