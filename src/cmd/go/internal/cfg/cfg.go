@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -124,17 +125,11 @@ func defaultContext() build.Context {
 	ctxt.GOOS = Goos
 	ctxt.GOARCH = Goarch
 
-	// Clear the GOEXPERIMENT-based tool tags, which we will recompute later.
-	var save []string
-	for _, tag := range ctxt.ToolTags {
-		if !strings.HasPrefix(tag, "goexperiment.") {
-			save = append(save, tag)
-		}
-	}
-	ctxt.ToolTags = save
-
+	// Recompute tool tags from the effective GOARCH and GO$GOARCH (including
+	// values from go.env); computeExperiment adds the goexperiment.* tags.
 	_, archEnv, _ := GetArchEnv()
-	if archEnv != "" {
+	ctxt.ToolTags = buildcfg.GogoarchTags(Goarch, archEnv)
+	if Goarch != "wasm" && archEnv != "" && !slices.Contains(ctxt.ToolTags, Goarch+"."+archEnv) {
 		ctxt.ToolTags = append(ctxt.ToolTags, Goarch+"."+archEnv)
 	}
 

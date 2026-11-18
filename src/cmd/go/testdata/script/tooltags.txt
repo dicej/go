@@ -1,3 +1,17 @@
+# Setting GOOS, GOARCH, and GOAMD64 via GOENV must derive the amd64.* tool
+# tags from those values, list amd64.v3 once, and not leak tool tags for
+# the host architecture.
+env GOOS=
+env GOARCH=
+env GOAMD64=
+env GOENV=$WORK/amd64.env
+cp amd64.env $GOENV
+go list -f '{{context.ToolTags}}'
+stdout 'amd64\.v1 amd64\.v2 amd64\.v3( |\])'
+! stdout 'amd64\.v3 .*amd64\.v3'
+! stdout 'amd64\.v4|wasm\.|arm64\.|arm\.|386\.|mips|ppc64|riscv64'
+env GOENV=
+
 env GOOS=linux
 
 env GOARCH=amd64
@@ -75,8 +89,33 @@ env GOWASM=satconv
 go list -f '{{context.ToolTags}}'
 stdout 'wasm.satconv'
 
+# Setting GOARCH=wasm and GOWASM=satconv,stackswitch via GOENV must derive
+# the wasm.* tool tags (selecting stackswitch_wasm.go), without leaking
+# host-arch tool tags.
+env GOOS=
+env GOARCH=
+env GOWASM=
+env GOENV=$WORK/go.env
+cp wasm.env $GOENV
+go list -f '{{context.ToolTags}}' runtime
+stdout 'wasm\.satconv wasm\.signext wasm\.stackswitch\]'
+! stdout 'amd64\.|arm64\.|386\.|arm\.|mips|ppc64|riscv64'
+go list -f '{{.GoFiles}}' runtime
+stdout 'stackswitch_wasm\.go'
+! stdout 'stackswitch_stub\.go'
+
+-- amd64.env --
+GOOS=linux
+GOARCH=amd64
+GOAMD64=v3
+
 -- go.mod --
 module m
 
 -- p.go --
 package p
+
+-- wasm.env --
+GOOS=js
+GOARCH=wasm
+GOWASM=satconv,stackswitch
