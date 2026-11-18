@@ -169,8 +169,9 @@ TEXT wasm_resume(SB), NOSPLIT, $0
 // If the function returns non-zero (an unwind), or after runtime.goexit
 // returns, wasm_goentry suspends on $yield if PAUSE != 0. Then it restarts
 // at g.sched.pc: at its entry for a goroutine that reuses this continuation
-// or resumes from the host, or mid-function for a recovered panic, whose
-// recovering frame resumes at its deferreturn call (PC_B != 0). A function
+// or resumes from the host, or mid-function for a recovered panic whose
+// recovering frame has no live Wasm frame on this continuation (see
+// wasmUnwindOff), which resumes at its deferreturn call (PC_B != 0). A function
 // entered there returns normally to its caller's resume point, which
 // wasm_goentry calls in turn, since the caller's Wasm frame is gone. That
 // is the only normal return allowed other than to goexit; any other calls
@@ -297,6 +298,17 @@ entry:
 					Br loop
 				End
 
+				// If a recovered panic's unwinding reached the root of the
+				// continuation without passing the recovering frame, the
+				// unwinding ends here, and the restart at g.sched.pc resumes
+				// that frame at its deferreturn. If the frame is below a
+				// JavaScript call into Go, that call's frames and the Wasm
+				// frames under them stay live: JavaScript must not return
+				// into the interrupted call (see wasmUnwindOff).
+				I32Const $runtime·wasmUnwindOff(SB)
+				I32Const $0
+				I32Store $0
+
 				// Callees set PAUSE only when they unwind.
 				Get PAUSE
 				If
@@ -333,6 +345,27 @@ entry:
 		Br entry
 	End
 	UNDEF
+
+// wasm_unwind_stop is called by the unwind handler of the recovering frame,
+// where a recovered panic's unwinding stops, with the PC the handler resumes
+// the frame at in R0. It ends the unwinding (wasmUnwindOff), and checks that
+// R0 is the PC runtime.recovery resumes at (wasmUnwindTarget), or throws.
+// The handler then runs the function's exit sequence (see
+// cmd/internal/obj/wasm.appendUnwindHandler).
+TEXT wasm_unwind_stop(SB), NOSPLIT, $0
+	I32Const $runtime·wasmUnwindOff(SB)
+	I32Const $0
+	I32Store $0
+
+	I32Const $runtime·wasmUnwindTarget(SB)
+	I64Load $0
+	Get R0
+	I64Ne
+	If
+		CALLNORESUME runtime·wasmBadUnwindStop(SB)
+	End
+
+	Return
 
 // gogo switches execution from g0 to the goroutine described by buf.
 // It runs on the Wasm stack of the goroutine that switched to g0 (see
@@ -397,15 +430,21 @@ TEXT runtime·gogo(SB), NOSPLIT, $0-8
 // that later reuses this stack, on owner or another g, resumes it with a new
 // goid, and it returns 1 to unwind the dead frames to wasm_goentry, which
 // starts the new goroutine at g.sched.pc, its entry. Nothing re-enters the
-// dead frames.
+// dead frames: their unwind handlers return 1, since wasmUnwindOff is 0
+// (wasmBadUnwindOff checks it).
 //
-// If g.sched.pc changed (a recovered panic), it also returns 1 to unwind to
-// wasm_goentry, which restarts at g.sched.pc. Otherwise it falls through,
-// and the caller continues where owner switched.
+// If owner.sched.pc changed (a recovered panic), it records the recovering
+// frame (wasmPrepareUnwind, on g0's stack), sets SP to its SP, and returns 1
+// to unwind the frames above it (see wasmUnwindOff); the Wasm frames of its
+// callers stay live. Otherwise it falls through, and the caller continues
+// where owner switched.
 //
-// owner is a *g held in a Wasm local across the call on g0, where the
-// garbage collector, which scans only linear memory, can't see it. That is
-// safe because a g is never freed: allgs keeps every g reachable.
+// owner is a *g held in a Wasm local across the call on g0 and across
+// Suspend, where the garbage collector, which scans only linear memory,
+// can't see it. That is safe because a g is never freed: allgs keeps every
+// g reachable.
+//
+// After a recovered panic, it clobbers R7 and R8.
 #define RESUME_AFTER_G0(owner, pc, goid) \
 	Get PAUSE; \
 	If; \
@@ -429,14 +468,37 @@ TEXT runtime·gogo(SB), NOSPLIT, $0-8
 		End; \
 		Suspend $const_wasmYieldTag; \
 	End; \
-	Get pc; \
-	I64Load g_sched+gobuf_pc(g); \
-	I64Ne; \
 	Get goid; \
 	I64Load g_goid(g); \
 	I64Ne; \
-	I32Or; \
 	If; \
+		I32Const $runtime·wasmUnwindOff(SB); \
+		I32Load $0; \
+		If; \
+			CALLNORESUME runtime·wasmBadUnwindOff(SB); \
+		End; \
+		I32Const $1; \
+		Return; \
+	End; \
+	Get pc; \
+	I64Load g_sched+gobuf_pc(g); \
+	I64Ne; \
+	If; \
+		MOVD SP, R7; \
+		MOVD g_m(g), R8; \
+		MOVD m_g0(R8), R8; \
+		I64Load (g_sched+gobuf_sp)(R8); \
+		I64Const $24; \
+		I64Sub; \
+		I32WrapI64; \
+		Set SP; \
+		MOVD R8, g; \
+		MOVD owner, 0(SP); \
+		MOVD R7, 8(SP); \
+		MOVD g_sched+gobuf_pc(owner), 16(SP); \
+		CALLNORESUME runtime·wasmPrepareUnwind(SB); \
+		MOVD owner, g; \
+		MOVD R7, SP; \
 		I32Const $1; \
 		Return; \
 	End
