@@ -12,9 +12,7 @@
 // linker declares a continuation table, wasm table wasmContTable, and every
 // g owns one slot of it, recorded in g.wasmCont.index. A slot holds the g's
 // suspended continuation, or null if it has none: the g has not started yet,
-// or wasm_resume has taken the continuation out to resume it. (On js, a
-// synchronous callback leaves its continuation in the slot of the g that
-// called into JavaScript; see wasm_export_resume.)
+// or wasm_resume has taken the continuation out to resume it.
 //
 // When a goroutine exits, its frames are abandoned and its continuation
 // stays suspended. It goes to a pool of continuations (wasmContFree), and
@@ -90,6 +88,11 @@ var (
 // wasmContAlloc gives gp, which malg just allocated, the next unused slot of
 // the continuation table, and adds another to wasmContFree.
 func wasmContAlloc(gp *g) {
+	if wasmContSpare == 0 {
+		// Reserve the host levels' spare slots before the first g's.
+		wasmContSpare = wasmContLast + 1
+		wasmContLast += wasmMaxHostLevels
+	}
 	gp.wasmCont.index = wasmContNext()
 	wasmContFree = append(wasmContFree, wasmContNext())
 }
@@ -151,6 +154,29 @@ func wasmFrameNeed(pc uintptr) uintptr {
 	return frame - abi.StackSmall
 }
 
+// Host calls into Go.
+//
+// The host may call back into Go while Go runs a host import, such as a
+// js.FuncOf callback (wasm_export_resume) during syscall/js.valueCall. Each
+// such call runs a nested wasm_host_loop on a new host level, on top of the
+// native frames of the host and of the continuation that called the import.
+
+// wasmMaxHostLevels bounds the nesting of host calls into Go.
+const wasmMaxHostLevels = 64
+
+var (
+	// wasmHostDepth is the number of host calls into Go in progress.
+	wasmHostDepth int32
+
+	// wasmContSpare is the first of wasmMaxHostLevels continuation table
+	// slots that no g owns. wasm_host_loop keeps the continuation of a
+	// synchronous callback at level d (d >= 1) in slot wasmContSpare+d
+	// between callbacks, so that the next callback at that level reuses
+	// it, and the slot of the g that called the host stays null while the
+	// g runs.
+	wasmContSpare int32
+)
+
 // Called from stackswitch_wasm.s.
 
 // wasmBadReturn calls throw when a function returns normally to wasm_goentry
@@ -173,6 +199,14 @@ func wasmBadG() {
 	throw("wasm: wasm_goentry running on g0")
 }
 
+// wasmHostBadReturn calls throw when a nested host call into Go ends on a
+// goroutine other than the one the host called in on: that goroutine paused
+// instead of the callback ending, for example because a //go:wasmexport
+// function blocked with no event to wait for.
+func wasmHostBadReturn() {
+	throw("wasm: host call into Go ended on another goroutine")
+}
+
 // wasmBadHostCall calls throw when the host calls into Go while g is g0,
 // for example from a host import called on the system stack. Go code
 // called by the host runs on g, which g0 cannot be.
@@ -180,4 +214,10 @@ func wasmBadG() {
 //go:nosplit
 func wasmBadHostCall() {
 	throw("wasm: host called into Go while running on g0")
+}
+
+// wasmHostTooDeep calls throw when host calls into Go nest more than
+// wasmMaxHostLevels deep.
+func wasmHostTooDeep() {
+	throw("wasm: host calls into Go nested too deeply")
 }

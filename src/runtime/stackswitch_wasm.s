@@ -577,3 +577,106 @@ again:
 		Br again
 	End
 	UNDEF
+
+// SPARE_SLOT pushes the slot of host level d's spare continuation, where d
+// is the i64 in reg (see wasmContSpare).
+#define SPARE_SLOT(reg) \
+	I32Const $runtime·wasmContSpare(SB); \
+	I32Load $0; \
+	Get reg; \
+	I32WrapI64; \
+	I32Add
+
+// wasm_host_loop runs wasm_scheduler_loop for a call from the host, on a new
+// host level d = wasmHostDepth (see wasmContSpare). Level 0 is the
+// program's start, or a js event after Go returned to the event loop.
+//
+// At a level d >= 1, the host called back into Go synchronously, while g
+// runs on an outer continuation, so g's slot is null. The nested loop runs g
+// on a continuation of its own, which it leaves parked in g's slot when the
+// callback ends (a js.FuncOf callback's pause), and
+// which restarts at g.sched.pc when resumed. wasm_host_loop moves it into
+// level d's spare slot then, and back into g's slot for the next callback
+// at that level. So g's slot is null again while g runs, and synchronous
+// callbacks reuse one continuation per level instead of leaving one behind
+// each.
+TEXT wasm_host_loop(SB), NOSPLIT, $0
+	// R1 = d; wasmHostDepth = d+1.
+	I32Const $runtime·wasmHostDepth(SB)
+	I32Load $0
+	I64ExtendI32U
+	Set R1
+	Get R1
+	I64Const $const_wasmMaxHostLevels
+	I64GeU
+	If
+		CALLNORESUME runtime·wasmHostTooDeep(SB)
+	End
+	I32Const $runtime·wasmHostDepth(SB)
+	Get R1
+	I32WrapI64
+	I32Const $1
+	I32Add
+	I32Store $0
+
+	// R0 = g's slot.
+	I32Load (g_wasmCont+wasmContPerG_index)(g)
+	I64ExtendI32U
+	Set R0
+
+	Get R1
+	I64Eqz
+	I32Eqz
+	If
+		// table[g's slot] = table[spare]; table[spare] = null.
+		Get R0
+		I32WrapI64
+		SPARE_SLOT(R1)
+		TableGet $const_wasmContTable
+		TableSet $const_wasmContTable
+		SPARE_SLOT(R1)
+		RefNull
+		TableSet $const_wasmContTable
+	End
+
+	Call wasm_scheduler_loop(SB)
+
+	// A nested loop returns when the callback ends, on the g that the host
+	// called in on, whose continuation is then in its slot (R0). If another
+	// goroutine paused instead (its slot differs: a live g keeps its slot),
+	// R0's continuation is parked in the middle of the callback: it must
+	// not become the level's spare one.
+	Get R1
+	I64Eqz
+	I32Eqz
+	I32Load (g_wasmCont+wasmContPerG_index)(g)
+	Get R0
+	I32WrapI64
+	I32Ne
+	I32And
+	If
+		CALLNORESUME runtime·wasmHostBadReturn(SB)
+	End
+
+	Get R1
+	I64Eqz
+	I32Eqz
+	If
+		// table[spare] = table[g's slot]; table[g's slot] = null.
+		SPARE_SLOT(R1)
+		Get R0
+		I32WrapI64
+		TableGet $const_wasmContTable
+		TableSet $const_wasmContTable
+		Get R0
+		I32WrapI64
+		RefNull
+		TableSet $const_wasmContTable
+	End
+
+	// wasmHostDepth = d.
+	I32Const $runtime·wasmHostDepth(SB)
+	Get R1
+	I32WrapI64
+	I32Store $0
+	Return
