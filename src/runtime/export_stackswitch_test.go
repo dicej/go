@@ -19,3 +19,9 @@ func WasmContTableSize() int32 { return wasmContTableSize() }
 // WasmContTableInitialSize returns the continuation table's size as the
 // linker declared it.
 func WasmContTableInitialSize() int32 { return wasmContInitSize }
+
+// WasmContPooled returns the number of continuations in the pool.
+func WasmContPooled() int32 { return wasmContPooled }
+
+// WasmContCreated returns the number of continuations created so far.
+func WasmContCreated() int32 { return wasmContCreated }

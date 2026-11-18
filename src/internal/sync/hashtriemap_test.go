@@ -933,14 +933,7 @@ func init() {
 // key-value pair, they must not both succeed.
 //
 // This test is a regression test for issue #70970.
-//
-// skipConcurrentCache, if set, is the reason to skip it.
-var skipConcurrentCache string
-
 func TestConcurrentCache(t *testing.T) {
-	if skipConcurrentCache != "" {
-		t.Skip(skipConcurrentCache)
-	}
 	t.Parallel()
 	type dummy [32]byte
 

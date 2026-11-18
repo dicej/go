@@ -285,3 +285,77 @@ func TestWasmTraceGoEnd(t *testing.T) {
 		t.Errorf("%d goroutines traced as ending, want at least %d", ended, n)
 	}
 }
+
+// TestWasmContPool checks that goroutines that start without a continuation
+// take a dead goroutine's continuation from the pool instead of creating
+// one: when many goroutines are started before any of them runs, as
+// internal/sync's TestConcurrentCache does, or when the goroutines that
+// exited ran on other g's.
+func TestWasmContPool(t *testing.T) {
+	base := runtime.NumGoroutine()
+
+	// Many goroutines started at once, which run one after another.
+	created := runtime.WasmContCreated()
+	const n = 20000
+	var wg sync.WaitGroup
+	wg.Add(n)
+	for range n {
+		go wg.Done()
+	}
+	wg.Wait()
+	waitGoroutines(t, base)
+	if d := runtime.WasmContCreated() - created; d > n/100 {
+		t.Errorf("%d goroutines created %d continuations, want at most %d", n, d, n/100)
+	}
+
+	// Many goroutines blocked at once, then as many again, partly on other
+	// g's.
+	const m = 500
+	release := make(chan struct{})
+	blockedSlots(m, release)
+	close(release)
+	waitGoroutines(t, base)
+	if p := runtime.WasmContPooled(); p < m*9/10 {
+		t.Errorf("%d continuations in the pool after %d goroutines exited, want at least %d", p, m, m*9/10)
+	}
+	created = runtime.WasmContCreated()
+	release = make(chan struct{})
+	blockedSlots(m, release)
+	close(release)
+	waitGoroutines(t, base)
+	if d := runtime.WasmContCreated() - created; d > m/10 {
+		t.Errorf("%d goroutines created %d continuations with the pool full, want at most %d", m, d, m/10)
+	}
+
+	// The pooled continuations work across stack growth, panics,
+	// runtime.Goexit and garbage collections, which free the Go stacks of
+	// dead g's but not their continuations.
+	runtime.GC()
+	done := make(chan bool)
+	for range 100 {
+		go func() {
+			useStackKB(16)
+			done <- true
+		}()
+		<-done
+	}
+	TestWasmContReuseAfterExitAndPanic(t)
+}
+
+// TestWasmContChurn starts many goroutines with deep stacks, with garbage
+// collections in between, which free the Go stacks of dead g's, so that
+// pooled continuations are reused repeatedly by goroutines on fresh stacks.
+func TestWasmContChurn(t *testing.T) {
+	for range 20 {
+		var wg sync.WaitGroup
+		for range 50 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				useStackKB(32)
+			}()
+		}
+		wg.Wait()
+		runtime.GC()
+	}
+}
