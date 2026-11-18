@@ -156,10 +156,12 @@ func wasmFrameNeed(pc uintptr) uintptr {
 
 // Host calls into Go.
 //
-// The host may call back into Go while Go runs a host import, such as a
-// js.FuncOf callback (wasm_export_resume) during syscall/js.valueCall. Each
-// such call runs a nested wasm_host_loop on a new host level, on top of the
-// native frames of the host and of the continuation that called the import.
+// The host may call back into Go while Go runs a host import (a gojs import
+// such as syscall/js.valueCall, or a //go:wasmimport function): a js.FuncOf
+// callback (wasm_export_resume) or a //go:wasmexport function
+// (wasm_export_call). Each such call runs a nested wasm_host_loop on a new
+// host level, on top of the native frames of the host and of the
+// continuation that called the import.
 
 // wasmMaxHostLevels bounds the nesting of host calls into Go.
 const wasmMaxHostLevels = 64
@@ -175,6 +177,16 @@ var (
 	// it, and the slot of the g that called the host stays null while the
 	// g runs.
 	wasmContSpare int32
+)
+
+// wasmExportStop is the PC_F (function index) of the //go:wasmexport wrapper
+// whose call wasm_export_call is running, or -1 if none (or if it just
+// returned), and wasmExportSP is g.stack.hi minus the wrapper's SP at the
+// call, which stays the same if the stack moves. wasm_goentry
+// ends the export call when the exported function returns to that wrapper.
+var (
+	wasmExportStop int32 = -1
+	wasmExportSP   int32
 )
 
 // Called from stackswitch_wasm.s.
@@ -220,4 +232,11 @@ func wasmBadHostCall() {
 // wasmMaxHostLevels deep.
 func wasmHostTooDeep() {
 	throw("wasm: host calls into Go nested too deeply")
+}
+
+// wasmBadExportReturn calls throw when a //go:wasmexport function returns to
+// the wrapper of the active export call at another SP: an outer export call
+// returned before an inner one.
+func wasmBadExportReturn() {
+	throw("wasm: out-of-order //go:wasmexport return")
 }
