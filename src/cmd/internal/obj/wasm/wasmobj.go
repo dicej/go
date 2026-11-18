@@ -491,7 +491,11 @@ func preprocess(ctxt *obj.Link, s *obj.LSym, newprog obj.ProgAlloc) {
 		// resume point (typically, the beginning of the
 		// function) and perform the morestack check again.
 		// This is why we don't need an explicit loop like
-		// other architectures.
+		// other architectures. With GOWASM=stackswitch,
+		// morestack instead returns here, but only once this
+		// check would pass (runtime.morestack uses the same
+		// predicate; see runtime.wasmFrameNeed), so no loop is
+		// needed either.
 		p = appendp(p, obj.ACALL, constAddr(0))
 		if s.Func().Text.From.Sym.NeedCtxt() {
 			p.To = obj.Addr{Type: obj.TYPE_MEM, Name: obj.NAME_EXTERN, Sym: morestack}

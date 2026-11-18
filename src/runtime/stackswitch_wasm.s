@@ -32,8 +32,11 @@ TEXT ·wasmContTableGrow(SB), NOSPLIT, $0-12
 // PAUSE != 0 (checked after each resume), then clears PAUSE and returns
 // (signature () -> ()). Callers enter with global g set to the non-g0
 // goroutine to run next; g0 has no continuation (see stackswitch_wasm.go).
-// Each $yield with PAUSE == 0 resumes the goroutine now in g; the yielded
-// continuation is stored back into the slot of the goroutine just resumed.
+// When g0's code switches to another goroutine (gogo), the switching
+// goroutine suspends and this loop resumes the goroutine now in g, so a
+// handoff g1 -> g0 -> g2 is one suspend and one resume. Each $yield with
+// PAUSE == 0 resumes the goroutine now in g; the yielded continuation is
+// stored back into the slot of the goroutine just resumed.
 TEXT wasm_scheduler_loop(SB), NOSPLIT, $0
 loop:
 	Loop
@@ -117,7 +120,7 @@ TEXT wasm_resume(SB), NOSPLIT, $0
 // runtime.goexit at its entry (PC_B 0), not at runtime.goexit+PCQuantum,
 // which is past goexit's leading NOP, mid-function. goexit ends the
 // goroutine as on other architectures, through goexit1 and mcall(goexit0),
-// and abandons its frames there.
+// and abandons its frames there (see RESUME_AFTER_G0).
 //
 // If the function returns non-zero (an unwind), or after runtime.goexit
 // returns, wasm_goentry suspends on $yield if PAUSE != 0. Then it restarts
@@ -247,5 +250,251 @@ entry:
 			Suspend $const_wasmYieldTag
 		End
 		Br entry
+	End
+	UNDEF
+
+// gogo switches execution from g0 to the goroutine described by buf.
+// It runs on the Wasm stack of the goroutine that switched to g0 (see
+// mcall). Returning 1 unwinds g0's frames back to that switch, where
+// RESUME_AFTER_G0 continues in place, unwinds to wasm_goentry (PAUSE, a
+// recovered panic, or a reused continuation), or suspends so that
+// wasm_scheduler_loop resumes g. At startup, it unwinds to rt0_go's caller
+// instead, which enters the loop.
+TEXT runtime·gogo(SB), NOSPLIT, $0-8
+	MOVD buf+0(FP), R0
+	MOVD gobuf_g(R0), R1
+	MOVD 0(R1), R2	// make sure g != nil
+
+	MOVD R1, g
+	MOVD gobuf_sp(R0), SP
+	MOVD gobuf_ctxt(R0), CTXT
+	// Clear gobuf fields to avoid retaining pointers across GC.
+	MOVD $0, gobuf_sp(R0)
+	MOVD $0, gobuf_ctxt(R0)
+
+	I32Const $1
+	Return
+
+// RESUME_AFTER_G0 finishes a switch to g0 whose code ended in gogo, which
+// unwound back here. owner is the g that this Wasm stack belongs to, and pc
+// and goid are the PC it saved in owner.sched and its goid before switching.
+//
+// If PAUSE is set (a pause on g0), it keeps unwinding to wasm_goentry,
+// which yields to wasm_scheduler_loop. If gogo switched to another
+// goroutine, it suspends this stack, which wasm_scheduler_loop stores in
+// owner's slot; the loop then resumes g, and resumes this stack when owner
+// runs again.
+//
+// A goroutine dies here, in mcall(goexit0) (from runtime.goexit or
+// runtime.Goexit) or in mcall(coroswitch_m) (a coroutine's exit): as on
+// other architectures, its frames are abandoned, not unwound. When owner is
+// reused by a new goroutine, the new goroutine resumes this stack with a new
+// goid, and it returns 1 to unwind the dead frames to wasm_goentry, which
+// starts the new goroutine at g.sched.pc, its entry. Nothing re-enters the
+// dead frames.
+//
+// If g.sched.pc changed (a recovered panic), it also returns 1 to unwind to
+// wasm_goentry, which restarts at g.sched.pc. Otherwise it falls through,
+// and the caller continues where owner switched.
+//
+// owner is a *g held in a Wasm local across the call on g0, where the
+// garbage collector, which scans only linear memory, can't see it. That is
+// safe because a g is never freed: allgs keeps every g reachable.
+#define RESUME_AFTER_G0(owner, pc, goid) \
+	Get PAUSE; \
+	If; \
+		I32Const $1; \
+		Return; \
+	End; \
+	Get g; \
+	Get owner; \
+	I64Ne; \
+	If; \
+		Suspend $const_wasmYieldTag; \
+	End; \
+	Get pc; \
+	I64Load g_sched+gobuf_pc(g); \
+	I64Ne; \
+	Get goid; \
+	I64Load g_goid(g); \
+	I64Ne; \
+	I32Or; \
+	If; \
+		I32Const $1; \
+		Return; \
+	End
+
+// func mcall(fn func(*g))
+// Switch to m.g0's stack, call fn(g).
+// Fn must never return. It should gogo(&g.sched)
+// to keep running g.
+//
+// fn runs on g0's Go stack but on this goroutine's Wasm stack; see
+// RESUME_AFTER_G0.
+TEXT runtime·mcall(SB), NOSPLIT, $0-8
+	MOVD fn+0(FP), CTXT
+	// R2 = m.g0
+	MOVD g_m(g), R1
+	MOVD m_g0(R1), R2
+
+	// Save the caller's PC and SP in g.sched, keeping caller's PC in R0.
+	MOVD 0(SP), R0
+	MOVD R0, g_sched+gobuf_pc(g)        // caller's PC
+	MOVD $fn+0(FP), g_sched+gobuf_sp(g) // caller's SP
+
+	// Calling mcall from g0 is a fatal runtime error.
+	Get g
+	Get R2
+	I64Eq
+	If
+		JMP runtime·badmcall(SB)
+	End
+
+	// R3 = the g this Wasm stack belongs to, R4 = its goroutine's goid.
+	MOVD g, R3
+	MOVD g_goid(g), R4
+
+	// Switch SP to g0's stack and push a synthetic mstart return address
+	// plus the gp argument for fn(gp).
+	I64Load (g_sched+gobuf_sp)(R2)
+	I64Const $16
+	I64Sub
+	I32WrapI64
+	Set SP
+	NOP	SP	// tell vet SP changed - stop checking offsets
+	MOVD $runtime·mstart(SB), 0(SP)
+	MOVD g, 8(SP)
+	MOVD R2, g
+
+	// Call fn. It returns 1 once gogo switches to the next goroutine (or
+	// PAUSE is set).
+	I32Const $0 // entry PC_B
+	Get CTXT
+	I32WrapI64
+	I32Load $2 // PC_F
+	CallIndirect $0
+	I32Eqz
+	If
+		CALLNORESUME runtime·badmcall2(SB)
+		CALLNORESUME runtime·abort(SB)
+	End
+
+	RESUME_AFTER_G0(R3, R0, R4)
+	I32Const $0
+	Return
+
+// systemstack and morestack_noctxt are shared with the default port in
+// asm_wasm.s. systemstack needs no change: fn never switches goroutines, so
+// it runs on g0's Go stack but on this goroutine's Wasm stack.
+
+// morestack is called from function f's prologue when more stack space is
+// required.
+//
+// newstack runs on g0's Go stack but on this goroutine's Wasm stack; see
+// RESUME_AFTER_G0. morestack returns 0 to f's prologue only once f's stack
+// check would pass, so the prologue needs no loop to re-run the check. If
+// newstack resumes f without growing its stack (it handled a preemption
+// request instead), morestack runs again for f, as f's prologue would on
+// other architectures (CALL morestack; JMP start).
+TEXT runtime·morestack(SB), NOSPLIT, $0-0
+again:
+	Loop
+		// R1 = g.m, R2 = m.g0
+		MOVD g_m(g), R1
+		MOVD m_g0(R1), R2
+
+		// Save f's context in g.sched, keeping f's PC in R0.
+		NOP	SP	// tell vet SP changed - stop checking offsets
+		MOVD 0(SP), R0
+		MOVD R0, g_sched+gobuf_pc(g)
+		MOVD $8(SP), g_sched+gobuf_sp(g) // f's SP
+		MOVD CTXT, g_sched+gobuf_ctxt(g)
+
+		// Cannot grow scheduler stack (m.g0).
+		Get g
+		Get R2
+		I64Eq
+		If
+			CALLNORESUME runtime·badmorestackg0(SB)
+			CALLNORESUME runtime·abort(SB)
+		End
+
+		// Cannot grow signal stack (m.gsignal).
+		Get g
+		I64Load m_gsignal(R1)
+		I64Eq
+		If
+			CALLNORESUME runtime·badmorestackgsignal(SB)
+			CALLNORESUME runtime·abort(SB)
+		End
+
+		// Record f's caller in m.morebuf.
+		MOVD 8(SP), m_morebuf+gobuf_pc(R1)
+		MOVD $16(SP), m_morebuf+gobuf_sp(R1) // f's caller's SP
+		MOVD g, m_morebuf+gobuf_g(R1)
+
+		// R3 = the g this Wasm stack belongs to, R4 = its goroutine's goid.
+		MOVD g, R3
+		MOVD g_goid(g), R4
+
+		// Switch SP to g0's stack and push a synthetic morestack return address.
+		I64Load (g_sched+gobuf_sp)(R2)
+		I64Const $8
+		I64Sub
+		I32WrapI64
+		Set SP
+		MOVD $runtime·morestack(SB), 0(SP)
+		MOVD R2, g
+
+		// R5 = how far above g.stackguard0 f's SP must be (wasmFrameNeed).
+		Get SP
+		I32Const $16
+		I32Sub
+		Set SP
+		MOVD R0, 0(SP)
+		CALLNORESUME runtime·wasmFrameNeed(SB)
+		MOVD 8(SP), R5
+		Get SP
+		I32Const $16
+		I32Add
+		Set SP
+
+		// Call newstack. It returns 1 once gogo switches to the next
+		// goroutine (or PAUSE is set).
+		I32Const $0 // entry PC_B
+		Call runtime·newstack(SB)
+		I32Eqz
+		If
+			CALLNORESUME runtime·abort(SB) // newstack must not return
+		End
+
+		RESUME_AFTER_G0(R3, R0, R4)
+
+		// Return if f's stack check passes: SP > g.stackguard0 + R5.
+		// Compare without adding to stackguard0, which may be
+		// stackPreempt, near the top of the address space.
+		Get SP
+		I64ExtendI32U
+		I64Load g_stackguard0(g)
+		I64GtU
+		Get SP
+		I64ExtendI32U
+		I64Load g_stackguard0(g)
+		I64Sub
+		Get R5
+		I64GtU
+		I32And
+		If
+			I32Const $0
+			Return
+		End
+
+		// Run morestack again for f: restore f's return address below its SP.
+		Get SP
+		I32Const $8
+		I32Sub
+		Set SP
+		MOVD R0, 0(SP)
+		Br again
 	End
 	UNDEF

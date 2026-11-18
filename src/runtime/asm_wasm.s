@@ -32,6 +32,10 @@ TEXT runtime·mstart(SB),NOSPLIT|TOPFRAME,$0
 DATA  runtime·mainPC+0(SB)/8,$runtime·main(SB)
 GLOBL runtime·mainPC(SB),RODATA,$8
 
+#ifndef GOWASM_stackswitch
+// Without GOWASM=stackswitch, gogo, mcall and morestack unwind to
+// wasm_pc_f_loop. stackswitch_wasm.s has the versions for GOWASM=stackswitch.
+
 TEXT runtime·gogo(SB), NOSPLIT, $0-8
 	MOVD buf+0(FP), R0
 	MOVD gobuf_g(R0), R1
@@ -103,6 +107,7 @@ TEXT runtime·mcall(SB), NOSPLIT, $0-8
 	Set SP
 
 	JMP runtime·badmcall2(SB)
+#endif
 
 // func systemstack(fn func())
 TEXT runtime·systemstack(SB), NOSPLIT, $0-8
@@ -218,6 +223,7 @@ TEXT runtime·switchToCrashStack0(SB), NOSPLIT, $0-8
 	CALL	runtime·abort(SB)
 	UNDEF
 
+#ifndef GOWASM_stackswitch
 // Called during function prolog when more stack is needed.
 //
 // The traceback routines see morestack on a g0 as being
@@ -266,6 +272,7 @@ TEXT runtime·morestack(SB), NOSPLIT, $0-0
 	MOVD g_sched+gobuf_sp(R2), SP
 	CALL runtime·newstack(SB)
 	UNDEF // crash if newstack returns
+#endif
 
 // morestack but not preserving ctxt.
 TEXT runtime·morestack_noctxt(SB),NOSPLIT,$0
