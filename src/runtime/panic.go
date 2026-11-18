@@ -686,6 +686,15 @@ func Goexit() {
 	p.goexit = true
 
 	p.start(sys.GetCallerPC(), getg().toStackOff(sys.GetCallerSP()))
+	goexitRunDefers(&p)
+}
+
+// goexitRunDefers runs the deferred calls for Goexit, whose _panic is p,
+// and then terminates the goroutine. It never returns.
+//
+// If a deferred call recovers a panic, Goexit's start returns again, and
+// Goexit calls goexitRunDefers again to run the rest of the deferred calls.
+func goexitRunDefers(p *_panic) {
 	for {
 		fn, ok := p.nextDefer()
 		if !ok {
@@ -888,6 +897,12 @@ func gopanic(e any) {
 // that could move the stack (toStackOff itself is nosplit).
 //
 // If p.goexit is true, then start may return multiple times.
+//
+// start must not be inlined: it records its caller's PC and SP, and a
+// recovered panic resumes Goexit where its call to start returns (see
+// recovery).
+//
+//go:noinline
 func (p *_panic) start(pc uintptr, sp stackOff) {
 	gp := getg()
 
