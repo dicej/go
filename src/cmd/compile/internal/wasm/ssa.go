@@ -149,6 +149,7 @@ func Init(arch *ssagen.ArchInfo) {
 	arch.Ginsnop = ginsnop
 
 	arch.SSAMarkMoves = ssaMarkMoves
+	arch.SSAGenBlockStart = ssaGenBlockStart
 	arch.SSAGenValue = ssaGenValue
 	arch.SSAGenBlock = ssaGenBlock
 }
@@ -183,7 +184,31 @@ func ginsnop(pp *objw.Progs) *obj.Prog {
 func ssaMarkMoves(s *ssagen.State, b *ssa.Block) {
 }
 
+func ssaGenBlockStart(s *ssagen.State, b *ssa.Block) {
+	// Under structured control flow, the first block's values follow the
+	// prologue.
+	if ws := b.Func.WasmStructure; ws != nil && b == b.Func.Blocks[0] && len(ws.Prologue) > 0 {
+		genStructured(s, b, ws.Prologue)
+		// The prologue emits no PC of its own, so PC 0 would take the
+		// position of the first instruction after it, which may be
+		// inlined. End PC 0 at the function's own position, so that
+		// FuncForPC at the entry finds the function (see issue 58300).
+		// Without a prologue, genssa's own check for that issue sees the
+		// first value; the prologue's instructions hide it from the check.
+		p := s.Prog(obj.ANOP)
+		p.Pos = s.FuncInfo().Text.Pos.WithNotStmt()
+	}
+}
+
 func ssaGenBlock(s *ssagen.State, b, next *ssa.Block) {
+	if ws := b.Func.WasmStructure; ws != nil {
+		genStructuredBlock(s, b, ws)
+		if s.OnWasmStackSkipped != 0 {
+			panic("wasm: bad stack")
+		}
+		return
+	}
+
 	switch b.Kind {
 	case block.BlockPlain, block.BlockDefer:
 		if next != b.Succs[0].Block() {
@@ -240,8 +265,20 @@ func ssaGenValue(s *ssagen.State, v *ssa.Value) {
 			// deferreturn calls using the address in
 			// _func.deferreturn. Hence, the call to
 			// deferreturn must itself be a resumption
-			// point so it gets a target PC.
-			s.Prog(wasm.ARESUMEPOINT)
+			// point so it gets a target PC. Under structured
+			// control flow, nothing jumps to it (a recovered
+			// panic runs a copy of the exit sequence instead),
+			// and a resume point can't be nested in blocks.
+			// A NOP still gives the call a PC of its own. The
+			// linker records that PC in _func.deferreturn,
+			// which runtime.recovery and initOpenCodedDefers
+			// require to be non-zero, so keep the NOP even
+			// though nothing jumps to it.
+			if v.Block.Func.WasmStructure != nil {
+				s.Prog(obj.ANOP)
+			} else {
+				s.Prog(wasm.ARESUMEPOINT)
+			}
 		}
 		if v.Op == ssaop.OpWasmLoweredClosureCall {
 			getValue64(s, v.Args[1])
