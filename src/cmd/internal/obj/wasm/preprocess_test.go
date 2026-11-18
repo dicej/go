@@ -113,23 +113,20 @@ func TestPreprocessGolden(t *testing.T) {
 
 // TestPreprocessStackSwitch checks the instructions preprocess generates for
 // the functions in testdata/preprocess.s with GOWASM=stackswitch against
-// those without it: functions that don't call deferreturn are the same, and
+// those without it: the stack check is the same, there is no br_table, and
 // a function that calls deferreturn gets an unwind handler.
 func TestPreprocessStackSwitch(t *testing.T) {
 	off := splitListing(t, asmListing(t, ""))
 	on := splitListing(t, asmListing(t, "stackswitch"))
 
-	// Functions that don't call deferreturn are the same either way. In
-	// particular, the morestack check in the prologue is: under
-	// stackswitch, runtime.morestack loops until the check passes before
-	// returning, rather than re-entering the function at its start.
+	// Under GOWASM=stackswitch, the prologue's stack check is unchanged
+	// (runtime.morestack loops until the check passes before returning,
+	// rather than re-entering at the start). Calls have no resume points,
+	// so functions without explicit resume points have no br_table.
 	for name := range off {
-		if name == "runtime.wasmTestDeferReturn" {
-			continue
-		}
-		if a, b := instrs(off[name]), instrs(on[name]); !slices.Equal(a, b) {
-			t.Errorf("GOWASM=stackswitch changed %s:\n%s", name,
-				diff.Diff("GOWASM=", []byte(strings.Join(a, "\n")), "GOWASM=stackswitch", []byte(strings.Join(b, "\n"))))
+		checkSamePrologue(t, name, instrs(off[name]), instrs(on[name]))
+		if slices.Contains(instrs(on[name]), "BrTable") {
+			t.Errorf("%s: BrTable with GOWASM=stackswitch", name)
 		}
 	}
 	if !slices.Equal(sortedKeys(off), sortedKeys(on)) {
