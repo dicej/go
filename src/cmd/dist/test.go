@@ -1026,8 +1026,8 @@ func (t *tester) registerTests() {
 				runOnHost: true,
 			},
 		)
-		// Validate linked modules using the builder's Wasm runtime
-		// (node for js, wasmtime for wasip1) when in $PATH.
+		// Validate linked modules and test js exit behavior using the builder's
+		// Wasm runtime (node for js, wasmtime for wasip1) when in $PATH.
 		t.registerTest("cmd/link/internal/wasm",
 			&goTest{
 				variant:   "host",

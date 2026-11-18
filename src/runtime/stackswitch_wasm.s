@@ -337,10 +337,10 @@ entry:
 // gogo switches execution from g0 to the goroutine described by buf.
 // It runs on the Wasm stack of the goroutine that switched to g0 (see
 // mcall). Returning 1 unwinds g0's frames back to that switch, where
-// RESUME_AFTER_G0 continues in place, unwinds to wasm_goentry (PAUSE, a
-// recovered panic, or a reused continuation), or suspends so that
-// wasm_scheduler_loop resumes g. At startup, it unwinds to rt0_go's caller
-// instead, which enters the loop.
+// RESUME_AFTER_G0 continues in place, unwinds to wasm_goentry (a recovered
+// panic or a reused continuation), or suspends so that wasm_scheduler_loop
+// resumes g. At startup, it unwinds to rt0_go's caller instead, which enters
+// the loop.
 TEXT runtime·gogo(SB), NOSPLIT, $0-8
 	MOVD buf+0(FP), R0
 	MOVD gobuf_g(R0), R1
@@ -380,16 +380,16 @@ TEXT runtime·gogo(SB), NOSPLIT, $0-8
 // unwound back here. owner is the g that this Wasm stack belongs to, and pc
 // and goid are the PC it saved in owner.sched and its goid before switching.
 //
-// If PAUSE is set (a pause on g0), it keeps unwinding to wasm_goentry,
-// which yields to wasm_scheduler_loop. If gogo switched to another
-// goroutine, it suspends this stack, which wasm_scheduler_loop stores in
-// owner's slot; the loop then resumes g, and resumes this stack when owner
-// runs again. If owner is dead, it first pools this stack (POOL_PUSH), so
-// that any goroutine may reuse it. It pools it only if owner is still
-// dead (goexit0's scheduling may already have reused owner for a new
-// goroutine, which then resumes this stack itself) and the pool has room
-// (it holds one continuation per g, and this stack then stays in owner's
-// slot).
+// PAUSE cannot reach RESUME_AFTER_G0: runtime.exit throws $exit, and
+// runtime.pause runs only on non-g0 goroutines. If PAUSE is set anyway, it
+// throws via wasmBadPause. If gogo switched to another goroutine, it
+// suspends this stack, which wasm_scheduler_loop stores in owner's slot; the
+// loop then resumes g, and resumes this stack when owner runs again. If
+// owner is dead, it first pools this stack (POOL_PUSH), so that any
+// goroutine may reuse it. It pools it only if owner is still dead
+// (goexit0's scheduling may already have reused owner for a new goroutine,
+// which then resumes this stack itself) and the pool has room (it holds one
+// continuation per g, and this stack then stays in owner's slot).
 //
 // A goroutine dies here, in mcall(goexit0) (from runtime.goexit or
 // runtime.Goexit) or in mcall(coroswitch_m) (a coroutine's exit): as on
@@ -409,8 +409,7 @@ TEXT runtime·gogo(SB), NOSPLIT, $0-8
 #define RESUME_AFTER_G0(owner, pc, goid) \
 	Get PAUSE; \
 	If; \
-		I32Const $1; \
-		Return; \
+		CALLNORESUME runtime·wasmBadPause(SB); \
 	End; \
 	Get g; \
 	Get owner; \
@@ -484,8 +483,7 @@ TEXT runtime·mcall(SB), NOSPLIT, $0-8
 	MOVD g, 8(SP)
 	MOVD R2, g
 
-	// Call fn. It returns 1 once gogo switches to the next goroutine (or
-	// PAUSE is set).
+	// Call fn. It returns 1 once gogo switches to the next goroutine.
 	I32Const $0 // entry PC_B
 	Get CTXT
 	I32WrapI64
@@ -577,8 +575,7 @@ again:
 		I32Add
 		Set SP
 
-		// Call newstack. It returns 1 once gogo switches to the next
-		// goroutine (or PAUSE is set).
+		// Call newstack. It returns 1 once gogo switches to the next goroutine.
 		I32Const $0 // entry PC_B
 		Call runtime·newstack(SB)
 		I32Eqz
@@ -628,7 +625,12 @@ again:
 
 // wasm_host_loop runs wasm_scheduler_loop for a call from the host, on a new
 // host level d = wasmHostDepth (see wasmContSpare). Level 0 is the
-// program's start, or a js event after Go returned to the event loop.
+// program's start, or a js event after Go returned to the event loop. It
+// catches $exit thrown by runtime.exit and clears PAUSE on return. When
+// nested (d >= 1), it cleans up the level and rethrows $exit so the
+// outermost loop catches it and stops the program instead of returning into
+// outer Go frames (unless a JS try/catch such as syscall/js.valueCall
+// intercepts the WebAssembly.Exception).
 //
 // At a level d >= 1, the host called back into Go synchronously, while g
 // runs on an outer continuation, so g's slot is null. The nested loop runs g
@@ -678,13 +680,25 @@ TEXT wasm_host_loop(SB), NOSPLIT, $0
 		TableSet $const_wasmContTable
 	End
 
-	Call wasm_scheduler_loop(SB)
+	// R2 stays 1 if $exit is caught, 0 on normal return.
+	I32Const $1
+	Set R2
+	Block
+		TryTable $const_wasmExitTag // catch $exit, branching to the end of Block
+			Call wasm_scheduler_loop(SB)
+			I32Const $0
+			Set R2
+		End
+	End
+	I32Const $0
+	Set PAUSE
 
 	// A nested loop returns when the callback ends, on the g that the host
 	// called in on, whose continuation is then in its slot (R0). If another
 	// goroutine paused instead (its slot differs: a live g keeps its slot),
 	// R0's continuation is parked in the middle of the callback: it must
-	// not become the level's spare one.
+	// not become the level's spare one. After $exit, which any goroutine
+	// may throw, the level ends anyway.
 	Get R1
 	I64Eqz
 	I32Eqz
@@ -692,6 +706,9 @@ TEXT wasm_host_loop(SB), NOSPLIT, $0
 	Get R0
 	I32WrapI64
 	I32Ne
+	I32And
+	Get R2
+	I32Eqz
 	I32And
 	If
 		CALLNORESUME runtime·wasmHostBadReturn(SB)
@@ -701,7 +718,8 @@ TEXT wasm_host_loop(SB), NOSPLIT, $0
 	I64Eqz
 	I32Eqz
 	If
-		// table[spare] = table[g's slot]; table[g's slot] = null.
+		// table[spare] = table[g's slot]; table[g's slot] = null. After
+		// an exit, the callback's continuation may be gone (null).
 		SPARE_SLOT(R1)
 		Get R0
 		I32WrapI64
@@ -718,6 +736,18 @@ TEXT wasm_host_loop(SB), NOSPLIT, $0
 	Get R1
 	I32WrapI64
 	I32Store $0
+
+	// If $exit was caught in a nested host loop (d >= 1), rethrow it so the
+	// outermost loop catches it and stops the program.
+	Get R2
+	If
+		Get R1
+		I64Eqz
+		I32Eqz
+		If
+			Throw $const_wasmExitTag
+		End
+	End
 	Return
 
 // wasm_export_call runs the Go function at pc (R0) for the wrapper of a
@@ -733,11 +763,12 @@ TEXT wasm_host_loop(SB), NOSPLIT, $0
 // runs it (see wasm_resume). wasm_goentry ends the nested loop when the
 // function returns to the wrapper: it checks that the wrapper's PC_F and SP
 // (as an offset below g.stack.hi) match wasmExportStop and wasmExportSP,
-// sets wasmExportStop to -1, and
-// suspends with PAUSE set. Nested export calls save and restore both, and
-// must return in LIFO order. An export call that ends without returning to
-// the wrapper (the program exits, or, on js, the scheduler pauses because
-// every goroutine is blocked) traps: it has no result to return.
+// sets wasmExportStop to -1, and suspends with PAUSE set. Nested export
+// calls save and restore both, and must return in LIFO order. An export call
+// that ends without returning to the wrapper (a top-level exit, or on js the
+// scheduler pausing because every goroutine is blocked) traps: it has no
+// result to return. A nested exit rethrows $exit past wasm_export_call to
+// the outermost host loop.
 //
 // Overwriting g.sched.pc is safe: g is running (the host called in during
 // one of its calls to the host) or parked by a PAUSE suspend in

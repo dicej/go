@@ -32,10 +32,14 @@ TEXT wasm_export_run(SB),NOSPLIT,$0
 	I64ExtendI32U
 	I64Store $8
 
-	I32Const $0 // entry PC_B
-	Call runtime·rt0_go(SB)
-	Drop
-	Call wasm_host_loop(SB)
+	Block
+		TryTable $const_wasmExitTag // catch $exit during startup (rt0_go)
+			I32Const $0 // entry PC_B
+			Call runtime·rt0_go(SB)
+			Drop
+			Call wasm_host_loop(SB)
+		End
+	End
 
 	Return
 
@@ -106,9 +110,19 @@ TEXT wasm_export_getsp(SB),NOSPLIT,$0
 	Get SP
 	Return
 
+#ifdef GOWASM_stackswitch
+// runtime·exit returns to the host under GOWASM=stackswitch by calling
+// runtime.wasmExit and throwing $exit (caught by wasm_host_loop or
+// wasm_export_run) instead of returning 1 (RETUNWIND) through every frame.
+TEXT runtime·exit(SB), NOSPLIT, $0-4
+	I32Const $0
+	Call runtime·wasmExit(SB)
+	Throw $const_wasmExitTag
+#else
 TEXT runtime·exit(SB), NOSPLIT, $0-4
 	I32Const $0
 	Call runtime·wasmExit(SB)
 	I32Const $1
 	Set PAUSE
 	RETUNWIND
+#endif
