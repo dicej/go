@@ -259,6 +259,10 @@ const (
 	ATableSize
 	ATableFill
 
+	ARefI31 // opcode 0xFB 0x1c
+	AI31GetS
+	AI31GetU
+
 	// WASM Vector instructions 0xFD 0x00 and following
 	AV128Load
 	AV128Load8x8S
@@ -553,6 +557,11 @@ const (
 
 	ARETUNWIND
 
+	ATHREADINDEX
+	ATHREADSUSPENDTHENRESUME
+	ATHREADNEWINDIRECT
+	AFUNCINDEX
+
 	AMOVB
 	AMOVH
 	AMOVW
@@ -577,6 +586,7 @@ const (
 	REG_RET2
 	REG_RET3
 	REG_PAUSE
+	REG_SCHEDULER
 
 	// i32 locals
 	REG_R0

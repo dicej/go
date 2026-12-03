@@ -44,7 +44,7 @@ loop:
 		// so the first copy stays on the stack for TableSet.
 		I32Load (g_wasmCont+wasmContPerG_index)(g)
 		I32Load (g_wasmCont+wasmContPerG_index)(g)
-		Call wasm_resume(SB)
+                Call wasm_resume(SB)
 		TableSet $const_wasmContTable
 
 		Get PAUSE
@@ -83,7 +83,7 @@ loop:
 TEXT wasm_resume(SB), NOSPLIT, $0
 	// R1 (a ref null $cont local) = the continuation in slot R0.
 	Get R0
-	TableGet $const_wasmContTable
+        TableGet $const_wasmContTable
 	Set R1
 	Get R1
 	RefIsNull
@@ -104,14 +104,16 @@ TEXT wasm_resume(SB), NOSPLIT, $0
 
 			// R1 = the continuation in slot R2, which becomes null.
 			Get R2
-			TableGet $const_wasmContTable
+                        TableGet $const_wasmContTable
 			Set R1
 			Get R2
 			RefNull
 			TableSet $const_wasmContTable
 		Else
-			RefFunc wasm_goentry(SB)
-			ContNew
+			FUNCINDEX $wasm_goentry(SB)//RefFunc wasm_goentry(SB)
+                        I32Const $0//
+                        THREADNEWINDIRECT//ContNew
+                        RefI31
 			Set R1
 			I32Const $runtime·wasmContCreated(SB)
 			I32Const $runtime·wasmContCreated(SB)
@@ -126,11 +128,19 @@ TEXT wasm_resume(SB), NOSPLIT, $0
 		TableSet $const_wasmContTable
 	End
 
-	Get R1
-	Resume
+        Get SCHEDULER//
+        THREADINDEX//
+        Set SCHEDULER//
+
+        Get R1
+        I31GetU
+        THREADSUSPENDTHENRESUME//Resume
+        Set SCHEDULER
+        Get R1
+        Return//
 
 	// Continuations never return normally; they always suspend.
-	UNDEF
+	//UNDEF
 
 // wasm_goentry is the root function of every goroutine continuation
 // (signature () -> ()). It never returns: a continuation is never finished.
@@ -222,14 +232,14 @@ entry:
 				I32Const $8
 				I32Sub
 				I64Load $0
-				Set R0
+				Set R1//Set R0
 
 				// If it returns to the wrapper of the active
 				// //go:wasmexport call (wasm_export_call), the call is
 				// complete: mark it done and suspend with PAUSE set, so
 				// that the nested wasm_scheduler_loop returns to the
 				// wrapper. The next resume restarts at g.sched.pc.
-				Get R0
+				Get R1//Get R0
 				I64Const $16
 				I64ShrU
 				I32WrapI64 // PC_F
@@ -257,13 +267,14 @@ entry:
 					I32Store $0
 					I32Const $1
 					Set PAUSE
-					Suspend $const_wasmYieldTag
+                                        Get SCHEDULER//
+                                        THREADSUSPENDTHENRESUME//Suspend $const_wasmYieldTag
 					Br entry
 				End
 
 				// If the goroutine's function returned to
 				// runtime.goexit+PCQuantum, the goroutine is done.
-				Get R0
+				Get R1//Get R0
 				I64Const $runtime·goexit(SB)
 				I64Const $1 // PCQuantum
 				I64Add
@@ -287,7 +298,8 @@ entry:
 			Get PAUSE
 			If
 				// Yield to wasm_scheduler_loop when pausing to the host.
-				Suspend $const_wasmYieldTag
+                                Get SCHEDULER//
+                                THREADSUSPENDTHENRESUME//Suspend $const_wasmYieldTag
 			End
 
 			// Otherwise another goroutine reuses this continuation.
@@ -302,7 +314,8 @@ entry:
 		Drop
 		Get PAUSE
 		If
-			Suspend $const_wasmYieldTag
+			Get SCHEDULER//
+                        THREADSUSPENDTHENRESUME//Suspend $const_wasmYieldTag
 		End
 		Br entry
 	End
@@ -434,7 +447,8 @@ TEXT runtime·gogo(SB), NOSPLIT, $0-8
 		If; \
 			POOL_PUSH(owner); \
 		End; \
-		Suspend $const_wasmYieldTag; \
+                Get SCHEDULER; \
+                THREADSUSPENDTHENRESUME; \
 	End; \
 	Get goid; \
 	I64Load g_goid(g); \
@@ -883,3 +897,56 @@ TEXT wasm_export_call(SB), NOSPLIT, $0
 	Get R2
 	I32Store $0
 	Return
+
+// params:
+// R0: old pointer
+// R1: old size
+// R2: alignment
+// R3: new size
+//
+// locals:
+// R4: cabi realloc offset
+// R5: new offset
+TEXT cabi_realloc(SB), NOSPLIT, $0
+        I32Const $runtime·cabiReallocOffset(SB)
+        I32Load $0
+        Set R4
+
+        // Align offset
+        Get R2
+        I32Const 1
+        I32Sub
+        Set R2
+        Get R2
+        Get R4
+        I32Add
+        Get R2
+        I32Const -1
+        I32Xor
+        I32And
+        Set R4
+
+        // Compute new offset
+        Get R4
+        Get R3
+        I32Add
+        Set R5
+
+        // Check that new offset is in bounds
+        Get R5
+        I32Const $runtime·cabiReallocStart(SB)
+        I32Load $0
+        I32Const $const_cabiReallocLength
+        I32Add
+        I32GtU
+        If
+                UNDEF
+        End
+
+        // Store new offset
+        I32Const $runtime·cabiReallocOffset(SB)
+        Get R5
+        I32Store $0
+
+        Get R4
+        Return

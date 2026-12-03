@@ -124,6 +124,13 @@ func (d *deadcodePass) init() {
 		d.mark(s, 0)
 	}
 
+	{
+		s := d.ldr.Lookup("cabi_realloc", 0)
+		if s != 0 {
+			d.mark(s, 0)
+		}
+	}
+
 	d.mapinitnoop = d.ldr.Lookup("runtime.mapinitnoop", abiInternalVer)
 	if d.mapinitnoop == 0 {
 		panic("could not look up runtime.mapinitnoop")

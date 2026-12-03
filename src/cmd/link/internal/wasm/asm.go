@@ -190,7 +190,8 @@ var wasmFuncTypes = map[string]*wasmFuncType{
 	"wasm_unwind_stop":        {Params: []byte{I64}},                                      // function pc
 	"wasm_export_call":        {Params: []byte{I64}},                                      // pc
 	"wasm_host_loop":          {Params: []byte{}},                                         //
-	"wasm_goentry":            {Params: []byte{}},                                         //
+	"wasm_goentry":            {Params: []byte{I32}},                                      //
+	"cabi_realloc":            {Params: []byte{I32, I32, I32, I32}, Results: []byte{I32}}, //
 }
 
 // pcBase is the base value for PCs on GOARCH=wasm.
@@ -333,6 +334,34 @@ func (st *wasm32State) asmb2(ctxt *ld.Link, ldr *loader.Loader) {
 	// these are added as import statements to the top of the WebAssembly binary
 	var hostImports []*wasmFunc
 	hostImportMap := make(map[loader.Sym]int64)
+
+	if buildcfg.GOWASM.StackSwitch {
+		hostImports = append(hostImports, &wasmFunc{
+			Module: "$root",
+			Name:   "[thread-index]",
+			Type: lookupType(&wasmFuncType{
+				Params:  []byte{},
+				Results: []byte{I32},
+			}, &types),
+		})
+		hostImports = append(hostImports, &wasmFunc{
+			Module: "$root",
+			Name:   "[thread-suspend-then-resume]",
+			Type: lookupType(&wasmFuncType{
+				Params:  []byte{I32},
+				Results: []byte{I32},
+			}, &types),
+		})
+		hostImports = append(hostImports, &wasmFunc{
+			Module: "$root",
+			Name:   "[thread-new-indirect-v0]",
+			Type: lookupType(&wasmFuncType{
+				Params:  []byte{I32, I32},
+				Results: []byte{I32},
+			}, &types),
+		})
+	}
+
 	for _, fn := range ctxt.Textp {
 		relocs := ldr.Relocs(fn)
 		for ri := 0; ri < relocs.Count(); ri++ {
@@ -361,6 +390,7 @@ func (st *wasm32State) asmb2(ctxt *ld.Link, ldr *loader.Loader) {
 	fns := make([]*wasmFunc, len(ctxt.Textp))
 	funcIndexes := make(map[int64]uint32, len(ctxt.Textp))
 	for i, fn := range ctxt.Textp {
+		fmt.Printf("adding %s\n", ldr.SymName(fn))
 		funcIndexes[ldr.SymValue(fn)] = uint32(i)
 	}
 	// Resolve aliases through the same PC index used for direct calls.
@@ -415,6 +445,13 @@ func (st *wasm32State) asmb2(ctxt *ld.Link, ldr *loader.Loader) {
 						continue
 					}
 					writeSleb128(wfn, int64(handle))
+				case objabi.R_WASMINDIRECTCALL:
+					idx, ok := funcIndexes[ldr.SymValue(rs)]
+					if !ok {
+						ldr.Errorf(fn, "indirect call target is not a defined WebAssembly function: %s", ldr.SymName(rs))
+						continue
+					}
+					writeSleb128(wfn, int64(idx))
 				case objabi.R_CALL:
 					idx, ok := funcIndexes[ldr.SymValue(rs)]
 					if !ok {
@@ -516,7 +553,7 @@ func initStackSwitchingTypes(types *[]*wasmFuncType) {
 		// wasm.EmptyFuncTypeIndex (1): () -> (), used for tags and continuations.
 		&wasmFuncType{Params: []byte{}, Results: []byte{}},
 		// wasm.ContinuationTypeIndex (2): (cont $EmptyFuncTypeIndex).
-		&wasmFuncType{isCont: true, contOf: wasm.EmptyFuncTypeIndex},
+		//&wasmFuncType{isCont: true, contOf: wasm.EmptyFuncTypeIndex},
 	)
 }
 
@@ -571,8 +608,8 @@ func writeFuncType(w io.ByteWriter, t *wasmFuncType) {
 
 // writeContRefType writes the Wasm reference type (ref null $ContinuationTypeIndex).
 func writeContRefType(w io.ByteWriter) {
-	w.WriteByte(0x63)                           // ref null
-	writeSleb128(w, wasm.ContinuationTypeIndex) // heaptype $ContinuationTypeIndex (s33)
+	w.WriteByte(0x63) // ref null
+	w.WriteByte(0x6C) // i31 //writeSleb128(w, wasm.ContinuationTypeIndex) // heaptype $ContinuationTypeIndex (s33)
 }
 
 // writeValTypes writes a Wasm resulttype vector, expanding the contRef sentinel
@@ -711,6 +748,7 @@ func writeGlobalSec(ctxt *ld.Link) {
 		I64, // 5: RET2
 		I64, // 6: RET3
 		I32, // 7: PAUSE
+		I32, // 8: SCHEDULER
 	}
 
 	writeUleb128(ctxt.Out, uint64(len(globalRegs))) // number of globals
@@ -745,24 +783,39 @@ func writeExportSec(ctxt *ld.Link, ldr *loader.Loader, lenHostImports int, funcI
 
 	switch buildcfg.GOOS {
 	case "wasip1":
-		writeUleb128(ctxt.Out, uint64(2+len(ldr.WasmExports))) // number of exports
-		var entry, entryExpName string
-		switch ctxt.BuildMode {
-		case ld.BuildModeExe:
-			entry = "_rt0_" + ctxt.Arch.Name + "_wasip1"
-			entryExpName = "_start"
-		case ld.BuildModeCShared:
-			entry = "_rt0_" + ctxt.Arch.Name + "_wasip1_lib"
-			entryExpName = "_initialize"
+		writeUleb128(ctxt.Out, uint64(4+len(ldr.WasmExports))) // number of exports
+
+		{
+			var entry, entryExpName string
+			switch ctxt.BuildMode {
+			case ld.BuildModeExe:
+				entry = "_rt0_" + ctxt.Arch.Name + "_wasip1"
+				entryExpName = "_start"
+			case ld.BuildModeCShared:
+				entry = "_rt0_" + ctxt.Arch.Name + "_wasip1_lib"
+				entryExpName = "_initialize"
+			}
+			s := ldr.Lookup(entry, 0)
+			if s == 0 {
+				ld.Errorf("export symbol %s not defined", entry)
+			}
+			idx := funcIndex(s)
+			writeName(ctxt.Out, entryExpName)   // the wasi entrypoint
+			ctxt.Out.WriteByte(0x00)            // func export
+			writeUleb128(ctxt.Out, uint64(idx)) // funcidx
 		}
-		s := ldr.Lookup(entry, 0)
-		if s == 0 {
-			ld.Errorf("export symbol %s not defined", entry)
+
+		{
+			s := ldr.Lookup("cabi_realloc", 0)
+			if s == 0 {
+				ld.Errorf("export symbol cabi_realloc not defined")
+			}
+			idx := funcIndex(s)
+			writeName(ctxt.Out, "cabi_realloc") // the wasi entrypoint
+			ctxt.Out.WriteByte(0x00)            // func export
+			writeUleb128(ctxt.Out, uint64(idx)) // funcidx
 		}
-		idx := funcIndex(s)
-		writeName(ctxt.Out, entryExpName)   // the wasi entrypoint
-		ctxt.Out.WriteByte(0x00)            // func export
-		writeUleb128(ctxt.Out, uint64(idx)) // funcidx
+
 		for _, s := range ldr.WasmExports {
 			idx := funcIndex(s)
 			writeName(ctxt.Out, ldr.SymName(s))
@@ -772,6 +825,11 @@ func writeExportSec(ctxt *ld.Link, ldr *loader.Loader, lenHostImports int, funcI
 		writeName(ctxt.Out, "memory") // memory in wasi
 		ctxt.Out.WriteByte(0x02)      // mem export
 		writeUleb128(ctxt.Out, 0)     // memidx
+
+		writeName(ctxt.Out, "__indirect_function_table")
+		ctxt.Out.WriteByte(0x01)  // table export
+		writeUleb128(ctxt.Out, 0) // tableidx
+
 	case "js":
 		writeUleb128(ctxt.Out, uint64(4+len(ldr.WasmExports))) // number of exports
 		for _, name := range []string{"run", "resume", "getsp"} {

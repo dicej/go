@@ -407,6 +407,9 @@ const (
 	wasmPendingThrowExit = 2
 )
 
+//go:wasmimport $root [thread-index]
+func threadIndex() int32
+
 // wasmHostEnter records a new host level. It is called by wasm_host_loop,
 // with the SP at the host's call as its caller's SP.
 //

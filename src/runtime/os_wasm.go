@@ -9,11 +9,34 @@ import (
 	"unsafe"
 )
 
+const cabiReallocLength = 1024 * 1024
+
+var cabiReallocStart uint32
+var cabiReallocOffset uint32
+
 func osinit() {
 	// https://webassembly.github.io/spec/core/exec/runtime.html#memory-instances
 	physPageSize = 64 * 1024
 	initBloc()
+
 	blocMax = uintptr(currentMemory()) * physPageSize // record the initial linear memory size
+
+	// Allocate memory for use by `cabi_realloc`
+	cabiReallocStart = uint32(uintptr(sbrk(cabiReallocLength)))
+	cabiReallocOffset = cabiReallocStart
+
+	// Force the wasi-preview1-component-adapter to allocate its stack by
+	// calling one of its functions, which will grow memory by one page.
+	// Then, we'll update `blocMax` and `bloc` to make sure we don't try to
+	// use that memory for anything else.
+	//
+	// Here we use `clock_time_get`, but could have used any cheap,
+	// side-effect-free function implemented by the adapter.
+	var time timestamp
+	clock_time_get(clockMonotonic, 0, &time)
+	blocMax = uintptr(currentMemory()) * physPageSize
+	bloc = blocMax
+
 	numCPUStartup = getCPUCount()
 	getg().m.procid = 2
 }

@@ -18,14 +18,15 @@ import (
 )
 
 var Register = map[string]int16{
-	"SP":    REG_SP,
-	"CTXT":  REG_CTXT,
-	"g":     REG_g,
-	"RET0":  REG_RET0,
-	"RET1":  REG_RET1,
-	"RET2":  REG_RET2,
-	"RET3":  REG_RET3,
-	"PAUSE": REG_PAUSE,
+	"SP":        REG_SP,
+	"CTXT":      REG_CTXT,
+	"g":         REG_g,
+	"RET0":      REG_RET0,
+	"RET1":      REG_RET1,
+	"RET2":      REG_RET2,
+	"RET3":      REG_RET3,
+	"PAUSE":     REG_PAUSE,
+	"SCHEDULER": REG_SCHEDULER,
 
 	"R0":  REG_R0,
 	"R1":  REG_R1,
@@ -112,6 +113,10 @@ const EmptyFuncTypeIndex = 1
 // (cont $EmptyFuncTypeIndex) under GOWASM=stackswitch.
 // Must match initStackSwitchingTypes in cmd/link/internal/wasm.
 const ContinuationTypeIndex = 2
+
+const ThreadIndexImportIndex = 0
+const ThreadSuspendThenResumeImportIndex = 1
+const ThreadNewIndirectImportIndex = 2
 
 // Wasm tag indices declared by the linker under GOWASM=stackswitch. Throw and
 // TryTable take ExitTagIndex as a required constant operand; Suspend takes
@@ -759,6 +764,8 @@ func preprocess(ctxt *obj.Link, s *obj.LSym, newprog obj.ProgAlloc) {
 				p = appendp(p, ACallIndirect)
 
 			default:
+				fmt.Println(call.To.Type)
+				fmt.Println(call.To.Sym)
 				panic("bad target for CALL")
 			}
 
@@ -1572,6 +1579,7 @@ var notUsePC_B = map[string]bool{
 	"wasm_resume":             true,
 	"wasm_host_loop":          true,
 	"wasm_unwind_stop":        true,
+	"cabi_realloc":            true,
 }
 
 func assemble(ctxt *obj.Link, s *obj.LSym, newprog obj.ProgAlloc) {
@@ -1587,14 +1595,15 @@ func assemble(ctxt *obj.Link, s *obj.LSym, newprog obj.ProgAlloc) {
 
 	hasLocalSP := false
 	regVars := [MAXREG - MINREG]*regVar{
-		REG_SP - MINREG:    {true, 0},
-		REG_CTXT - MINREG:  {true, 1},
-		REG_g - MINREG:     {true, 2},
-		REG_RET0 - MINREG:  {true, 3},
-		REG_RET1 - MINREG:  {true, 4},
-		REG_RET2 - MINREG:  {true, 5},
-		REG_RET3 - MINREG:  {true, 6},
-		REG_PAUSE - MINREG: {true, 7},
+		REG_SP - MINREG:        {true, 0},
+		REG_CTXT - MINREG:      {true, 1},
+		REG_g - MINREG:         {true, 2},
+		REG_RET0 - MINREG:      {true, 3},
+		REG_RET1 - MINREG:      {true, 4},
+		REG_RET2 - MINREG:      {true, 5},
+		REG_RET3 - MINREG:      {true, 6},
+		REG_PAUSE - MINREG:     {true, 7},
+		REG_SCHEDULER - MINREG: {true, 8},
 	}
 	var varDecls []*varDecl
 	useAssemblyRegMap := func() {
@@ -1648,6 +1657,9 @@ func assemble(ctxt *obj.Link, s *obj.LSym, newprog obj.ProgAlloc) {
 		useAssemblyRegMap()
 	case "gcWriteBarrier":
 		varDecls = []*varDecl{{count: 5, typ: i64}}
+		useAssemblyRegMap()
+	case "cabi_realloc":
+		varDecls = []*varDecl{{count: 2, typ: i32}}
 		useAssemblyRegMap()
 	case "runtime.gcWriteBarrier1",
 		"runtime.gcWriteBarrier2",
@@ -1715,7 +1727,7 @@ func assemble(ctxt *obj.Link, s *obj.LSym, newprog obj.ProgAlloc) {
 		writeUleb128(w, decl.count)
 		w.WriteByte(byte(decl.typ))
 		if decl.typ == contRef {
-			w.WriteByte(ContinuationTypeIndex)
+			w.WriteByte(0x6C) //w.WriteByte(ContinuationTypeIndex)
 		}
 	}
 
@@ -1804,6 +1816,32 @@ func assemble(ctxt *obj.Link, s *obj.LSym, newprog obj.ProgAlloc) {
 			// Despite what the spec implies, this is the format of a 128-bit constant.
 			writeLE64(w, p.From.Offset)
 			writeLE64(w, p.To.Offset)
+			continue
+
+		case ATHREADINDEX:
+			writeOpcode(w, ACall)
+			writeUleb128(w, ThreadIndexImportIndex)
+			continue
+
+		case ATHREADSUSPENDTHENRESUME:
+			writeOpcode(w, ACall)
+			writeUleb128(w, ThreadSuspendThenResumeImportIndex)
+			writeOpcode(w, ADrop)
+			continue
+
+		case ATHREADNEWINDIRECT:
+			writeOpcode(w, ACall)
+			writeUleb128(w, ThreadNewIndirectImportIndex)
+			continue
+
+		case AFUNCINDEX:
+			writeOpcode(w, AI32Const)
+			s.AddRel(ctxt, obj.Reloc{
+				Type: objabi.R_WASMINDIRECTCALL,
+				Off:  int32(w.Len()),
+				Siz:  1, // actually variable sized
+				Sym:  p.From.Sym,
+			})
 			continue
 		}
 
@@ -1977,7 +2015,7 @@ func assemble(ctxt *obj.Link, s *obj.LSym, newprog obj.ProgAlloc) {
 		case ARefNull:
 			// Note this is the type index of the one type we use this
 			// instruction for.
-			w.WriteByte(ContinuationTypeIndex)
+			w.WriteByte(0x6C) //w.WriteByte(ContinuationTypeIndex)
 
 		case AContNew:
 			// As with ARefNull, there is only one type at which we use this instruction.
@@ -2056,9 +2094,12 @@ func writeOpcode(w *bytes.Buffer, as obj.As) {
 		w.WriteByte(byte(as - ARefNull + 0xD0))
 	case as < AI32TruncSatF32S:
 		w.WriteByte(byte(as - AContNew + 0xE0))
-	case as < AV128Load:
+	case as < ARefI31:
 		w.WriteByte(0xFC)
 		w.WriteByte(byte(as - AI32TruncSatF32S + 0x00))
+	case as < AV128Load:
+		w.WriteByte(0xFB)
+		w.WriteByte(byte(as - ARefI31 + 0x1C))
 	case as <= AI32x4RelaxedDotI8x16I7x16AddS: // [AV128Load, AI32x4RelaxedDotI8x16I7x16AddS]
 		// Vector instructions are the 0xFD prefix followed by a
 		// ULEB128-encoded opcode index. The opcodes are declared in
