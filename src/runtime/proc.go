@@ -3577,7 +3577,7 @@ top:
 	// If a callback returned and no other goroutine is awake,
 	// then wake event handler goroutine which pauses execution
 	// until a callback was triggered.
-	gp, otherReady := beforeIdle(now, pollUntil, netpollinited() && netpollAnyWaiters())
+	gp, otherReady := beforeIdle(now, pollUntil, netpollinited() && (netpollAnyWaiters() || pollUntil != 0))
 	if gp != nil {
 		trace := traceAcquire()
 		casgstatus(gp, _Gwaiting, _Grunnable)
